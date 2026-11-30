@@ -256,18 +256,21 @@ impl ClassCursors {
         Self::default()
     }
 
-    /// Enter the inner level. Its sequence is longer by the `markers` that
-    /// this level splices in and that land ([`landing_count`]). Returns the
-    /// previous hint, for [`Self::leave`].
-    pub(crate) fn enter<M: ClassMarker>(&mut self, markers: &[M]) -> Option<usize> {
-        let saved = self.full_len;
-        self.full_len = saved.map(|l| l + landing_count(markers, l));
-        saved
-    }
-
-    /// Leave the inner level, restoring the hint [`Self::enter`] returned.
-    pub(crate) fn leave(&mut self, saved: Option<usize>) {
-        self.full_len = saved;
+    /// Run `f` at the inner marker level, and return its value. The sequence
+    /// of that level is longer by the `markers` that the outer level splices
+    /// in and that land ([`landing_count`]). So `f` sees a longer length hint.
+    /// After `f`, the method restores the hint of the outer level. The cursors
+    /// that `f` moves keep their new values.
+    pub(crate) fn with_inner_level<M: ClassMarker, R>(
+        &mut self,
+        markers: &[M],
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let outer = self.full_len;
+        self.full_len = outer.map(|l| l + landing_count(markers, l));
+        let out = f(self);
+        self.full_len = outer;
+        out
     }
 }
 

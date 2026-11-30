@@ -1,6 +1,6 @@
 # 17: One method for the `enter` and `leave` of the class cursors
 
-Status: ready-for-agent
+Status: resolved
 
 Blocked by: None
 
@@ -155,3 +155,57 @@ The diff deletes `ClassCursors::enter`, `ClassCursors::leave`, their six calls i
 - Triage did not run a mutation check of the three sites. The list of guard tests in
   **References** comes from reading the tests.
 - Neither repo has a `.out-of-scope/` directory, so no prior rejection applies.
+
+### Implementation notes
+
+- The name is `ClassCursors::with_inner_level`. It is `pub(crate)`.
+- The three sites of `LatentNetwork` pass `Some(class)` from the closure, in place of
+  the reborrow `Some(&mut *class)`. Their comments do not change.
+- The new test is `with_inner_level_lengthens_the_length_hint_then_restores_it`, in
+  the tests of the class module. Its markers are `Start`, `End` and `Custom(5)` with a hint
+  of 5, so the inner hint is 7 and `markers.len()` gives 8. Its closure writes
+  `network` and `stack`. The second part runs an open-ended stream.
+
+### Mutation result
+
+Each break below fails the new test. Each run is
+`cargo test --lib -- --test-threads=1 with_inner_level_lengthens_the_length_hint_then_restores_it`
+on flex. Each break is undone.
+
+| Break of `with_inner_level` | Failed check | Values |
+|---|---|---|
+| No restore of the hint after `f` | The cursors after the call | `full_len` is `Some(7)`, not `Some(5)` |
+| No lengthening of the hint | The hint in the closure | `Some(5)`, not `Some(7)` |
+| A restore of the whole struct | The cursors after the call | `network` and `stack` are 0, not 2 and 3 |
+| `markers.len()` in place of `landing_count` | The hint in the closure | `Some(8)`, not `Some(7)` |
+| A stream gets a hint: `Some(outer.unwrap_or(0) + …)` | The hint of the stream in the closure | `Some(0)`, not `None` |
+
+The check of the returned value has no break that compiles. `R` is generic and `f` is
+`FnOnce`, so the only value of type `R` is the one that `f` returns.
+
+### Review
+
+The standards review found no hard violation. It gave three changes, and each one is
+in the diff:
+
+- The doc of the new test said "one marker level down". The current docs put the
+  network below the stack, so the doc says "at the inner marker level".
+- The doc of `with_inner_level` said "this level". It says "the outer level".
+- The name of the new test starts with the name of the method, as the names of the
+  other tests of the module do.
+
+The spec review found the diff in line with the brief. It asked for the stream break
+and the note on the returned value above.
+
+### Test results
+
+- Red: before the method existed, `cargo check --all-targets` failed with E0599
+  (no method `with_inner_level`) at the two calls of the new test.
+- Green: the new test passes. `cargo test --lib -- --test-threads=1
+  reference::tests::class reference::tests::multi_gate` passes 24 tests, with
+  `class_tokens_split_forward_matches_single_forward`,
+  `class_tokens_step_matches_forward_with_full_len` and
+  `latent_network_multi_gate_class_markers_prime_step_matches_forward`.
+- `./scripts/check.sh` passes on flex: 213 tests pass, 4 are ignored, and none
+  fail. The log has no warning. The coverage of `src/` is 4005 of 4533 lines,
+  298 of 412 branches and 124 of 206 conditions.

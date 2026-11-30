@@ -105,11 +105,9 @@ where
         let x = self.in_proj.forward(x);
         // The sequence of the stack is this one, made longer by the class
         // tokens.
-        let saved = class.enter(&self.class_tokens);
-        let (x, caches) = self
-            .layers
-            .forward_padded(x, caches, options, Some(&mut *class), padding);
-        class.leave(saved);
+        let (x, caches) = class.with_inner_level(&self.class_tokens, |class| {
+            self.layers.forward_padded(x, caches, options, Some(class), padding)
+        });
         let x = self.head(x);
         (x, caches)
     }
@@ -215,9 +213,9 @@ where
         }
         // The stack can still hold latents that wait for the next token. The
         // class tokens above just went past.
-        let saved = class.enter(&self.class_tokens);
-        let (y, caches) = self.layers.prime(batch, caches, Some(&mut *class));
-        class.leave(saved);
+        let (y, caches) = class.with_inner_level(&self.class_tokens, |class| {
+            self.layers.prime(batch, caches, Some(class))
+        });
         if let Some(y) = y {
             out = Some(self.head(y));
         }
@@ -237,12 +235,9 @@ where
         let (x, caches) = match class {
             // The sequence of the stack is this one, made longer by the class
             // tokens.
-            Some(class) => {
-                let saved = class.enter(&self.class_tokens);
-                let out = self.layers.step(x, caches, Some(&mut *class));
-                class.leave(saved);
-                out
-            }
+            Some(class) => class.with_inner_level(&self.class_tokens, |class| {
+                self.layers.step(x, caches, Some(class))
+            }),
             None => self.layers.step(x, caches, None),
         };
         (self.head(x), caches)

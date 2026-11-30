@@ -1,5 +1,6 @@
 //! The placement plans of the class markers, with no container: the output
-//! indices, the window plan and the prime plan.
+//! indices, the window plan and the prime plan. Also the length hint of the
+//! inner marker level.
 
 use super::*;
 
@@ -125,4 +126,29 @@ fn class_prime_plan_emits_only_what_waits_for_the_next_token() {
     assert_eq!(cursor.offset, 2);
     assert_eq!(class_prime_plan(&markers, &mut cursor, "test"), vec![(0, 1)]);
     assert_eq!(cursor.offset, 3);
+}
+
+/// A network runs its stack at the inner marker level. In that call, the
+/// length hint counts the class tokens of the network that land. After the
+/// call, the method restores the hint of the network. The cursors that the
+/// call moved keep their new values.
+#[test]
+fn with_inner_level_lengthens_the_length_hint_then_restores_it() {
+    // L = 5 ⇒ S u0 u1 u2 u3 u4 E. `Custom(5)` has no token 5 to precede, so it
+    // does not land. The stack sees 7 positions.
+    let markers = vec![ClassToken::Start, ClassToken::End, ClassToken::Custom(5)];
+    let mut class = ClassCursors::new(5);
+    let inner = class.with_inner_level(&markers, |class| {
+        class.network = 2;
+        class.stack = 3;
+        class.full_len
+    });
+    assert_eq!(inner, Some(7));
+    assert_eq!(class, ClassCursors { full_len: Some(5), network: 2, stack: 3 });
+
+    // An open-ended stream has no hint at either level.
+    let mut class = ClassCursors::stream();
+    let inner = class.with_inner_level(&[ClassToken::Start], |class| class.full_len);
+    assert_eq!(inner, None);
+    assert_eq!(class, ClassCursors::stream());
 }
