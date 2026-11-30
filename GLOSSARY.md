@@ -132,6 +132,17 @@ The forward, the backward and the optimizer update of one batch (one window,
 in an LM run).
 _Avoid_: optimizer step
 
+**Extra loss**:
+A loss of the forward of a training step that the backward adds to the main
+loss. The metrics do not report it. Example: the ratio loss of an H-Net.
+_Avoid_: auxiliary loss
+
+**Extra pass**:
+A forward and a backward on a batch of its own, after the backward of a
+training step. Its gradients add to the gradients of that training step.
+Example: the contrast of `tiny-stories`.
+_Avoid_: auxiliary loss, second backward
+
 **Captured step**:
 A call of a fixed shape that the backend records once and then replays as one
 dispatch. The call is a step, a forward or a training step.
