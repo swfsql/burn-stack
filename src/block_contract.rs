@@ -24,6 +24,10 @@
 //! - The contract builds the block on [`test_device`], for one application,
 //!   when its docs do not give another device or count. It draws random
 //!   inputs.
+//! - A contract that runs a block or a stack first adds noise to each float
+//!   parameter, so no float parameter keeps its initial value. When the
+//!   contract compares a block or a stack with its copy, the copy holds the
+//!   same values.
 //! - The tolerance goes through [`dtype_tol`]. The outputs and the caches of
 //!   a real block can be large, so each check of values uses
 //!   [`max_rel_diff`].
@@ -70,7 +74,7 @@ const WARM: usize = 2;
 
 /// `block_forward` over a window equals `block_step` unrolled over the same
 /// window, on the outputs and on the final cache. Both start from the zero
-/// cache.
+/// cache. Noise first moves each float parameter away from its initial value.
 ///
 /// The containers rely on this: `forward` for training and prefill, `step`
 /// for decode.
@@ -82,7 +86,7 @@ pub fn forward_equals_step_unrolled<C: BlockConfig>(
     run_contract("forward_equals_step_unrolled", || {
         let device = test_device();
         let tol = dtype_tol(f32_tol);
-        let block = config.init_block(&device);
+        let block = config.init_block(&device).map(&mut Jitter);
         let x_bsd = randn(BATCH, SEQUENCE, config.d_model(), &device);
 
         let zero = || block.zero_cache(BATCH, &device);
@@ -99,7 +103,8 @@ pub fn forward_equals_step_unrolled<C: BlockConfig>(
 /// A window split in two through the cache equals one window. The forward of
 /// the first part gives a cache. The forward of the second part starts from
 /// that cache. Together they give the outputs and the final cache of one
-/// forward over the whole window.
+/// forward over the whole window. Noise first moves each float parameter
+/// away from its initial value.
 ///
 /// The containers rely on this to continue a sequence in a later call, for
 /// example a prefill and then a decode.
@@ -113,7 +118,7 @@ pub fn forward_splits_into_windows_through_the_cache<C: BlockConfig>(
     run_contract("forward_splits_into_windows_through_the_cache", || {
         let device = test_device();
         let tol = dtype_tol(f32_tol);
-        let block = config.init_block(&device);
+        let block = config.init_block(&device).map(&mut Jitter);
         let x_bsd = randn(BATCH, SEQUENCE, config.d_model(), &device);
 
         let zero = || block.zero_cache(BATCH, &device);
@@ -136,7 +141,7 @@ pub fn forward_splits_into_windows_through_the_cache<C: BlockConfig>(
 /// times, from a warm cache and from the zero cache. Each row alone starts
 /// from its row of the same cache as the batch. In both runs, the final cache
 /// of an empty row (a row with no real token) is its row of the incoming
-/// cache.
+/// cache. Noise first moves each float parameter away from its initial value.
 ///
 /// The containers rely on this to run rows of different lengths in one
 /// batch. See the `pad` of [`Block::block_forward`].
@@ -151,7 +156,7 @@ pub fn padded_rows_equal_each_row_alone<C: BlockConfig>(
         let device = test_device();
         let tol = dtype_tol(f32_tol);
         let d_model = config.d_model();
-        let block = config.init_block(&device);
+        let block = config.init_block(&device).map(&mut Jitter);
         // A full row, a short row, and an empty row.
         let lens = [SEQUENCE, SPLIT, 0];
         let batch = lens.len();
@@ -196,7 +201,8 @@ pub fn padded_rows_equal_each_row_alone<C: BlockConfig>(
 ///
 /// The origin and the incoming cache are two different warm caches: the
 /// caches of two forwards over random tokens. So a block that starts a
-/// segment from the zero cache or from the incoming cache fails.
+/// segment from the zero cache or from the incoming cache fails. Noise first
+/// moves each float parameter away from its initial value.
 ///
 /// The rows hold 4 units of positions. A unit is the smallest multiple of
 /// the reset alignment that is at least 3. Row 0 holds three segments. Row 1
@@ -215,7 +221,7 @@ pub fn packed_segments_equal_each_segment_alone<C: BlockConfig>(
         let device = test_device();
         let tol = dtype_tol(f32_tol);
         let d_model = config.d_model();
-        let block = config.init_block(&device);
+        let block = config.init_block(&device).map(&mut Jitter);
         let Some(align) = block.reset_align(&options) else {
             return;
         };
@@ -328,7 +334,8 @@ pub fn json_round_trip_keeps_the_config<C: BlockConfig>(
         let device = test_device();
         let tol = dtype_tol(f32_tol);
         let json = config_to_json(config);
-        let parsed = C::load_binary(json.as_bytes()).unwrap_or_else(|e| panic!("the JSON of the config does not parse: {e}"));        let json_again = config_to_json(&parsed);
+        let parsed = C::load_binary(json.as_bytes()).unwrap_or_else(|e| panic!("the JSON of the config does not parse: {e}"));
+        let json_again = config_to_json(&parsed);
         assert!(
             json_again == json,
             "the parsed config writes another JSON.\nThe JSON of the config:\n{json}\nThe JSON of the parsed \
@@ -364,7 +371,8 @@ pub fn json_round_trip_keeps_the_config<C: BlockConfig>(
 /// The check reads the outputs, not the tensors that the traversal visits. So
 /// a field that the traversal skips keeps its old value, and the outputs
 /// show it. The two caches come from one step and from two steps. A field
-/// that the second step does not change stays unseen.
+/// that the second step does not change stays unseen. Noise first moves each
+/// float parameter away from its initial value.
 ///
 /// The containers move a cache through the traversal in these operations:
 ///
@@ -383,7 +391,7 @@ pub fn cache_traversal_moves_every_field<C: BlockConfig>(
         let device = test_device();
         let tol = dtype_tol(f32_tol);
         let d_model = config.d_model();
-        let block = config.init_block(&device);
+        let block = config.init_block(&device).map(&mut Jitter);
         let zero = block.zero_cache(BATCH, &device);
         let (_, first) = step_unrolled(&block, randn(BATCH, 1, d_model, &device), zero);
         let (_, second) = step_unrolled(&block, randn(BATCH, 1, d_model, &device), first.clone());
@@ -494,6 +502,10 @@ pub fn untied_stack_equals_the_stack_of_its_application_views<C: BlockConfig + C
 /// forward and the step unrolled. The stacks are on the autodiff backend of
 /// the test device.
 ///
+/// Noise first moves each float parameter of the stack with no cut away from
+/// its initial value. The stack with a cut is a copy of that stack, so the
+/// two stacks hold the same values.
+///
 /// Layer 0 of the stack with a cut is an untracked layer. It runs the block
 /// of [`Module::valid`] on the inner backend, and its cache goes through the
 /// backend hop ([`cache_to_inner`](crate::modules::cache_to_inner) and
@@ -512,7 +524,7 @@ pub fn cut_keeps_the_outputs_and_the_caches<C: BlockConfig + Clone>(
     run_contract("cut_keeps_the_outputs_and_the_caches", || {
         let device = test_device().autodiff();
         let tol = dtype_tol(f32_tol);
-        let no_cut = LayersBuilder::new(CUT_REAL_LAYERS, config.clone()).init(&device);
+        let no_cut = LayersBuilder::new(CUT_REAL_LAYERS, config.clone()).init(&device).map(&mut Jitter);
         let cut = Layers { grad_horizon: Some(GradHorizon::last(1, CUT_REAL_LAYERS)), ..no_cut.clone() };
         let x_bsd = randn(BATCH, SEQUENCE, config.d_model(), &device);
 
@@ -697,8 +709,22 @@ fn check(what: &str, diff: f32, tol: f32) {
     assert!(diff <= tol, "{what} differ by {diff}. The tolerance is {tol}.");
 }
 
-/// Adds noise to each float parameter. So no float parameter keeps its
-/// initial value.
+/// Adds noise to each float parameter: a normal draw with a standard
+/// deviation of 0.1. So no float parameter keeps its initial value.
+///
+/// A parameter at its initial value can hide a call that ignores it. For
+/// example, the decay of [`RefBlock`](crate::reference::RefBlock) starts at
+/// zero. Then a step that reads zero in place of the decay gives the same
+/// outputs as a step that reads the decay.
+///
+/// The noise keeps the [`ParamId`](burn::module::ParamId) and the configured
+/// state of each parameter ([`Param::map`]). The untied views find a
+/// parameter by its id. On an autodiff device, the new value is a derived
+/// tensor, not a leaf. No contract reads a gradient, so this changes no
+/// check.
+///
+/// [`Module::map`] does not visit a plain `Tensor` field or a
+/// `#[module(skip)]` field. So the noise does not reach these fields.
 struct Jitter;
 
 impl ModuleMapper for Jitter {
