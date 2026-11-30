@@ -9,7 +9,7 @@ seam only when no row fits the change.
 | Containers with `RefBlock` (ADR-0005) | `src/reference/tests/`, one file for each mechanism | A container that breaks a contract: forward/step parity, windows through the cache, virtual layers, gradient horizon, packed rows | A failure that only a real family shows |
 | Block contracts | `src/block_contract/tests.rs`: each contract on `RefBlock`, and on a private block that breaks it. Each family crate runs each contract on each block setting that it ships. | A block that breaks a contract. A contract function that cannot fail. | A need of a container that no contract states. A coverage compare can show code that only a deleted family test ran. |
 | The Muon plan | `src/optim/segmented/tests.rs`: the update of each sub-projection. `src/reference/tests/muon.rs`: the plans of the containers, the module optimizer and its report. The two Muon contracts in `src/block_contract/tests.rs`, and `src/modules/hnet/tests.rs`. | An error in the allowlist, in the plan of a container or in the update of a sub-projection. A spec of a block that selects a weight of the network. | Whether the plan trains well. Which projections a family gives to Muon: each family crate checks its own list. |
-| One module alone | The sibling `tests.rs` of the module, for example in `src/modules/hnet/`, `src/modules/loss/`, `src/modules/norm/` or `src/utils/scheduler/` | An error inside that module | An error in how the containers use it |
+| One module alone | The sibling `tests.rs` of the module, for example in `src/modules/hnet/`, `src/modules/loss/`, `src/modules/norm/` or `src/utils/scheduler/`. The tests of `src/examples/` need the feature `examples-common`. `src/examples/session/tests.rs` drives a `Session` in the call order of the epoch loops, with no model. | An error inside that module | An error in how the containers use it. A loop of an example that calls `Session` in another order. |
 
 A burn-mamba test builds against the pin of burn-stack. To run it against a
 local change, enable the `[patch]` of burn-mamba. The "Changes in both repos"
@@ -32,9 +32,10 @@ the ticket gives each break and each test that it failed.
 
 ## Coverage gate
 
-`scripts/check.sh` runs `scripts/coverage.py`. The script gives the line,
-branch and condition coverage of `src/` by the lib tests. It does not count a
-test file. Its header defines each item and the compare.
+`scripts/check.sh` runs `scripts/coverage.py` with `--features
+examples-common`. The script gives the line, branch and condition coverage of
+`src/` by the lib tests, the code of `examples` included. It does not count a
+test file. Its header defines each item, the features and the compare.
 
 A box without `cargo-llvm-cov` or the nightly toolchain skips it with a note.
 When nightly has no `llvm-tools-preview`, the run installs it. A family crate
@@ -48,12 +49,13 @@ A ticket with a coverage gate states `BASE`: a commit, or a report that
 background:
 
 ```bash
-python3 scripts/coverage.py --revision BASE --save tmp/<ticket>/coverage-base.json
+python3 scripts/coverage.py --features examples-common --revision BASE --save tmp/<ticket>/coverage-base.json
 ```
 
 The run builds `BASE` in the git worktree `target/coverage-base/`, so the edits
 of the working tree do not change the report. Its first build takes some
-minutes.
+minutes. Give the `--features` of the coverage step of the check. With other
+features, the compare starts with a warning.
 
 After the change, run
 `./scripts/check.sh --coverage-base tmp/<ticket>/coverage-base.json`. Its

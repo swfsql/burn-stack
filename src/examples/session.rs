@@ -21,6 +21,9 @@
 //! ([`TrainingProgress::shuffle_seed`]). These batches are statistically the
 //! rest of the epoch, never a replay of its start.
 
+#[cfg(test)]
+mod tests;
+
 use crate::examples::training::{Budget, Lr};
 use burn::data::dataloader::Progress;
 use burn::prelude::*;
@@ -70,7 +73,8 @@ pub struct Cadence {
     pub checkpoint_every: Option<usize>,
     /// Training steps between periodic validations. `None` ⇒ none.
     pub valid_every: Option<usize>,
-    /// The batches that a periodic validation reads. `None` ⇒ the whole split.
+    /// The batches that a validation reads. `None` ⇒ the whole split. A full
+    /// validation does not use this cap. Some examples run one at each epoch end.
     pub valid_batches: Option<usize>,
 }
 

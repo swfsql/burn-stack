@@ -2,7 +2,7 @@
 """The line, branch and condition coverage of the `src/` of a crate by its lib tests.
 
 Usage:
-  scripts/coverage.py [CRATE] [--files] [--save FILE] [--base BASE | --revision REV]
+  scripts/coverage.py [CRATE] [--features FEATURES] [--files] [--save FILE] [--base BASE | --revision REV]
   scripts/coverage.py --check-tools
   scripts/coverage.py --selftest
 
@@ -10,12 +10,21 @@ CRATE is the directory of a crate, for example a family crate. The default is
 the current directory. The script runs the lib tests of the crate under
 `cargo llvm-cov` on nightly, with `-Zcoverage-options=condition`. Nightly rustc
 has no MC/DC, and condition coverage is the nearest to it. The tests run on one
-thread, as in `cargo test --lib -- --test-threads=1`. Each run first deletes the
+thread, as in `cargo test --lib [--features FEATURES] -- --test-threads=1`. Each run first deletes the
 counts and the build artifacts of the crate (`cargo llvm-cov clean
 --workspace`), so the crate builds again. The dependencies stay.
 
+`--features` gives the cargo features of the run, as the `--features` of
+cargo: names with a comma or a space between them. The run adds them to the
+default features. With no `--features`, the run has the default features only.
+For example, the check of burn-stack gives `--features examples-common`, so
+the report counts the code of `examples`.
+
 The report counts the items of the `src/` of the crate. It does not count a
-test file: a `tests.rs`, or a file in a `tests/` directory.
+test file: a `tests.rs`, or a file in a `tests/` directory. The code of a
+feature that the run does not enable has no item in the report. A file in a
+directory `examples/` or `benches/` counts: the script disables the default
+file filter of `cargo llvm-cov`, which drops these directories.
 
 - Line: a line with code. A test covers it when the test runs it.
 - Branch: one outcome (true or false) of one condition. The compiler instruments
@@ -33,13 +42,19 @@ outcome as not covered, as `llvm-cov` does for a line.
 
 Compare: `--base` takes a git revision or a report that `--save` wrote. For a
 revision, the script runs the lib tests of that revision in a git worktree at
-`target/coverage-base/` of the crate. A revision with a relative path
-dependency does not build there. Save a report of it instead.
+`target/coverage-base/` of the crate, with the `--features` of the working
+tree. A revision with a relative path dependency does not build there. Save a
+report of it instead.
 
 Revision: `--revision` measures a git revision in the same worktree, and not
 the working tree. With `--save`, it writes the report of the revision. The
 worktree is separate from the working tree. So the report of a base can build
 while the working tree changes, and a later `--base FILE` reads it.
+
+A report records its crate and its `--features`. A report that has no record
+of its features ran with no `--features`. When the base and the working tree
+have a different crate or different features, the compare starts with a
+warning.
 
 The compare lists each item that the base covers and the working tree does not
 cover. The `git diff` of the two `src/` trees matches each line of the base to
@@ -59,6 +74,8 @@ prompt (`CARGO_LLVM_COV_SETUP=yes`). Set `CARGO_LLVM_COV_SETUP=no` to stop
 that install. The script installs no other tool.
 """
 import argparse
+import contextlib
+import io
 import json
 import os
 import pathlib
@@ -79,6 +96,29 @@ COVERAGE_OPTION = "-Zcoverage-options=condition"
 BASE_TREE = "target/coverage-base"
 # The kinds of item. A count line names them in this order.
 KINDS = ("lines", "branches", "conditions")
+
+
+def parse_features(text):
+    """The sorted names of a `--features` value, with no duplicate. `None` gives no name."""
+    return sorted(set(re.split(r"[\s,]+", text or "")) - {""})
+
+
+def lib_test_args(features):
+    """The arguments of `cargo llvm-cov` that run the lib tests with `features`, and give no report."""
+    args = ["--lib", "--no-report"]
+    if features:
+        args += ["--features", ",".join(features)]
+    return args + ["--", "--test-threads=1"]
+
+
+def report_args(*options):
+    """The arguments of `cargo llvm-cov` that give a report with `options`.
+
+    By default, `cargo llvm-cov` drops each file in a directory `tests`,
+    `examples` or `benches`, at any depth. That drops `src/examples/` of
+    burn-stack. So the report keeps each file, and `counted_path` selects them.
+    """
+    return ["report", *options, "--no-default-ignore-filename-regex"]
 
 
 def is_test_file(path):
@@ -302,11 +342,18 @@ def fraction(covered, total):
     return f"{covered} of {total} ({covered / total:.1%})" if total else "0 of 0"
 
 
+def features_text(features):
+    return f"`--features {','.join(features)}`" if features else "no `--features`"
+
+
 def compare(base, new):
     """The text of the compare of a base report and the report of the working tree."""
     out = []
     if base["crate"] != new["crate"]:
         out += [f"WARNING: the base measures `{base['crate']}`, and the working tree measures `{new['crate']}`.", ""]
+    if base["features"] != new["features"]:
+        base_features, new_features = features_text(base["features"]), features_text(new["features"])
+        out += [f"WARNING: the base runs with {base_features}, and the working tree runs with {new_features}.", ""]
     old_totals, new_totals = totals(base), totals(new)
     out += ["| measure | base | working tree |", "|---|---|---|"]
     for kind in old_totals:
@@ -335,7 +382,7 @@ def summary(report, files):
 
 
 # The keys of a report that JSON holds as they are.
-PLAIN_KEYS = ("crate", "commit", "dirty", "texts")
+PLAIN_KEYS = ("crate", "features", "commit", "dirty", "texts")
 
 
 def to_json(report):
@@ -350,6 +397,8 @@ def to_json(report):
 def from_json(data):
     if data.get("format") != FORMAT:
         sys.exit(f"error: the report has the format {data.get('format')}. This script reads the format {FORMAT}.")
+    # A report with no `features` key ran with no `--features`.
+    data = {"features": [], **data}
     out = {key: data[key] for key in PLAIN_KEYS}
     out["lines"] = {path: dict(pairs) for path, pairs in data["lines"].items()}
     out["conditions"] = {
@@ -386,8 +435,8 @@ def git(cwd, *args):
     return done.stdout.strip()
 
 
-def measure(root, target=None):
-    """The report of the crate in the directory `root`, from a run of its lib tests.
+def measure(root, features, target=None):
+    """The report of the crate in the directory `root`, from a run of its lib tests with `features`.
 
     `target` is the cargo target directory. The default is the one of cargo.
     """
@@ -415,9 +464,9 @@ def measure(root, target=None):
     # of the crate first. The dependencies stay, so only the crate builds again.
     run(["clean", "--workspace"], sys.stderr)
     # The output of the tests goes to stderr, so stdout holds only the report.
-    run(["--lib", "--no-report", "--", "--test-threads=1"], sys.stderr)
-    export = json.loads(run(["report", "--json", "--skip-functions"], subprocess.PIPE))
-    lcov = run(["report", "--lcov"], subprocess.PIPE)
+    run(lib_test_args(features), sys.stderr)
+    export = json.loads(run(report_args("--json", "--skip-functions"), subprocess.PIPE))
+    lcov = run(report_args("--lcov"), subprocess.PIPE)
     lines, conditions = items(export, lcov, root.as_posix())
     texts = {}
     for file in sorted((root / "src").rglob("*.rs")):
@@ -428,6 +477,7 @@ def measure(root, target=None):
         crate = tomllib.load(manifest)["package"]["name"]
     return {
         "crate": crate,
+        "features": features,
         "commit": git(root, "rev-parse", "HEAD"),
         "dirty": bool(git(root, "status", "--porcelain", "--", ".")),
         "texts": texts,
@@ -436,8 +486,8 @@ def measure(root, target=None):
     }
 
 
-def measure_revision(root, revision):
-    """The report of a git revision of the crate in `root`, from a run in the worktree `BASE_TREE`."""
+def measure_revision(root, revision, features):
+    """The report of a git revision of the crate in `root`, from a run with `features` in the worktree `BASE_TREE`."""
     commit = git(root, "rev-parse", "--verify", f"{revision}^{{commit}}")
     inner = root.relative_to(git(root, "rev-parse", "--show-toplevel"))
     tree = root / BASE_TREE
@@ -453,17 +503,22 @@ def measure_revision(root, revision):
     tracked = output(["git", "-C", str(root), "cat-file", "-e", f"{commit}:{lock}"]) is not None
     if not tracked and (root / "Cargo.lock").exists():
         shutil.copyfile(root / "Cargo.lock", base_root / "Cargo.lock")
-    report = measure(base_root, target=base_root / "target")
+    report = measure(base_root, features, target=base_root / "target")
     report["dirty"] = False
     return report
 
 
 def label(report):
-    changes = ", with uncommitted changes" if report["dirty"] else ""
-    return f"{report['commit'][:12]}{changes}"
+    parts = [report["commit"][:12]]
+    if report["dirty"]:
+        parts.append("with uncommitted changes")
+    if report["features"]:
+        parts.append(features_text(report["features"]))
+    return ", ".join(parts)
 
 
-def main():
+def main(argv=None):
+    """Run the script with the arguments `argv`. The default is the command line."""
     parser = argparse.ArgumentParser(
         description="The line, branch and condition coverage of the src/ of a crate by its lib tests."
     )
@@ -473,6 +528,13 @@ def main():
         default=".",
         type=pathlib.Path,
         help="the directory of the crate. The default is the current directory",
+    )
+    parser.add_argument(
+        "--features",
+        metavar="FEATURES",
+        type=parse_features,
+        default=[],
+        help="the cargo features of the run and of the run of a base revision, added to the default features",
     )
     parser.add_argument(
         "--base",
@@ -492,7 +554,7 @@ def main():
         "--check-tools", action="store_true", help="exit with 1 when the box does not have the coverage tools"
     )
     parser.add_argument("--selftest", action="store_true", help="run the tests of this script")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.selftest:
         run_selftests(SELFTESTS)
@@ -508,7 +570,10 @@ def main():
     if args.revision is not None and args.base is not None:
         sys.exit("error: give --base or --revision, not both.")
     root = args.crate.resolve()
-    new = measure(root) if args.revision is None else measure_revision(root, args.revision)
+    if args.revision is None:
+        new = measure(root, args.features)
+    else:
+        new = measure_revision(root, args.revision, args.features)
     if args.save is not None:
         args.save.parent.mkdir(parents=True, exist_ok=True)
         args.save.write_text(json.dumps(to_json(new)), encoding="utf-8")
@@ -519,7 +584,7 @@ def main():
     if pathlib.Path(args.base).is_file():
         base = from_json(json.loads(pathlib.Path(args.base).read_text(encoding="utf-8")))
     else:
-        base = measure_revision(root, args.base)
+        base = measure_revision(root, args.base, args.features)
     print(f"# Coverage of the `src/` of {new['crate']}: {args.base} ({label(base)}) -> working tree ({label(new)})\n")
     print(compare(base, new), end="")
 
@@ -605,8 +670,16 @@ fn g() {}
 NEW_A = "// A comment.\n" + BASE_A.replace("fn g() {}", "fn g() { }")
 
 
-def make_report(texts, lines, conditions=None):
-    return {"crate": "c", "commit": "0" * 40, "dirty": False, "texts": texts, "lines": lines, "conditions": conditions or {}}
+def make_report(texts, lines, conditions=None, features=()):
+    return {
+        "crate": "c",
+        "features": list(features),
+        "commit": "0" * 40,
+        "dirty": False,
+        "texts": texts,
+        "lines": lines,
+        "conditions": conditions or {},
+    }
 
 
 def section(text, heading):
@@ -701,6 +774,72 @@ def a_covered_condition_on_a_changed_line_is_changed():
     )
 
 
+def the_features_reach_the_test_run():
+    assert parse_features(None) == [], "no `--features`"
+    assert parse_features("examples-common") == ["examples-common"]
+    assert parse_features("b, a  b") == ["a", "b"], "a comma or a space between the names"
+    assert lib_test_args([]) == ["--lib", "--no-report", "--", "--test-threads=1"], "no feature option"
+    wanted = ["--lib", "--no-report", "--features", "a,b", "--", "--test-threads=1"]
+    assert lib_test_args(["a", "b"]) == wanted, lib_test_args(["a", "b"])
+
+
+def a_report_keeps_the_files_of_an_examples_directory():
+    assert report_args("--lcov") == ["report", "--lcov", "--no-default-ignore-filename-regex"]
+    assert counted_path("/r/src/examples/session.rs", "/r") == "src/examples/session.rs"
+    assert counted_path("/r/src/examples/session/tests.rs", "/r") is None, "a test file"
+
+
+def small_report(features=()):
+    """A report of one file with one covered line, from a run with `features`."""
+    return make_report({"src/a.rs": BASE_A}, {"src/a.rs": {2: 4}}, features=features)
+
+
+def a_saved_report_keeps_its_features():
+    report = small_report(["examples-common"])
+    assert from_json(json.loads(json.dumps(to_json(report))))["features"] == ["examples-common"]
+    # A saved report with no `features` key.
+    old = to_json(small_report())
+    del old["features"]
+    assert from_json(json.loads(json.dumps(old)))["features"] == []
+
+
+def the_compare_warns_when_the_features_differ():
+    base, new = small_report(), small_report(["examples-common"])
+    warning = "WARNING: the base runs with no `--features`, and the working tree runs with `--features examples-common`."
+    assert_lines(compare(base, new), [warning])
+    assert "WARNING" not in compare(new, new)
+
+
+def a_base_revision_runs_with_the_features_of_the_working_tree():
+    runs = []
+
+    def fake_measure(root, features, target=None):
+        runs.append(("working tree", features))
+        return small_report(features)
+
+    def fake_measure_revision(root, revision, features):
+        runs.append((revision, features))
+        return small_report(features)
+
+    stubs = {"missing_tools": lambda: [], "measure": fake_measure, "measure_revision": fake_measure_revision}
+    saved = {name: globals()[name] for name in stubs}
+    globals().update(stubs)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            # The base `HEAD~1` is not a file, so it is a revision.
+            main([".", "--features", "examples-common", "--base", "HEAD~1"])
+            main([".", "--features", "examples-common", "--revision", "HEAD~2"])
+    finally:
+        globals().update(saved)
+    assert runs == [
+        ("working tree", ["examples-common"]),
+        ("HEAD~1", ["examples-common"]),
+        ("HEAD~2", ["examples-common"]),
+    ], runs
+    assert "WARNING" not in out.getvalue(), out.getvalue()
+    assert "`--features examples-common`" in out.getvalue().splitlines()[0], "the heading names the features"
+
+
 def run_selftests(tests):
     """Run each test. A failed test sets the exit status."""
     failed = 0
@@ -722,6 +861,11 @@ SELFTESTS = [
     a_covered_condition_that_loses_one_outcome_is_lost,
     a_lost_branch_of_a_condition_that_the_base_does_not_cover_loses_no_condition,
     a_covered_condition_on_a_changed_line_is_changed,
+    the_features_reach_the_test_run,
+    a_report_keeps_the_files_of_an_examples_directory,
+    a_saved_report_keeps_its_features,
+    the_compare_warns_when_the_features_differ,
+    a_base_revision_runs_with_the_features_of_the_working_tree,
 ]
 
 

@@ -39,7 +39,8 @@ change does not need to update it.
 cargo check                              # type-check the lib surface
 cargo check --all-targets                # + tests
 cargo check --features examples-common   # + the example scaffolding
-cargo test --lib -- --test-threads=1     # run the tests (flex = the CPU default)
+cargo test --lib --features examples-common -- --test-threads=1
+                                         # run the tests, those of `examples` included (flex = the CPU default)
 cargo doc --no-deps                      # build the docs
 ./scripts/check.sh                       # the lines above + host paths + prose + coverage
 ```

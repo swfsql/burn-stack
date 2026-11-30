@@ -67,17 +67,22 @@ check_prose() {
     return "$failed"
 }
 
+# The lib tests run with `examples-common`, so they include the tests of
+# `examples`. While only `examples` needs that feature, one run is enough.
+test_features=examples-common
+
 # Report the coverage of `src/` by the lib tests, or compare it with
-# `--coverage-base`. A box without the coverage tools skips it.
+# `--coverage-base`. The run has the features of the lib tests, so the report
+# counts the code of `examples`. A box without the coverage tools skips it.
 check_coverage() {
     if ! python3 scripts/coverage.py --check-tools; then
         echo "note: this box has no coverage tools, so the coverage did not run." >&2
         return 0
     fi
     if [ -n "$coverage_base" ]; then
-        python3 scripts/coverage.py . --base "$coverage_base"
+        python3 scripts/coverage.py . --features "$test_features" --base "$coverage_base"
     else
-        python3 scripts/coverage.py .
+        python3 scripts/coverage.py . --features "$test_features"
     fi
 }
 
@@ -96,6 +101,6 @@ python3 scripts/coverage.py --selftest
 
 cargo check --all-targets
 cargo check --features examples-common
-cargo test --lib -- --test-threads=1
+cargo test --lib --features "$test_features" -- --test-threads=1
 check_coverage
 cargo doc --no-deps
