@@ -42,8 +42,8 @@ pub fn take_peak() -> Option<u64> {
     Some(PEAK.swap(0, Ordering::Relaxed)).filter(|&peak| peak > 0)
 }
 
-/// Before training window `window` (counted from 0 in this process): clean up
-/// the memory of `device`. With `every`, before each `every`-th window. Else
+/// Before training window `window` (counted from 0 by the training loop):
+/// clean up the memory of `device`. With `every`, before each `every`-th window. Else
 /// before windows 0, 1, 2, 4, 8, … and before each 256th window.
 pub fn cleanup(device: &Device, window: u64, every: Option<u64>) {
     let due = match every {

@@ -1,32 +1,59 @@
 //! The character-level language-model loop, shared by the `tiny-stories`
 //! examples of the consumer crates.
 //!
-//! [`LmModel`] holds everything model-specific. An example supplies a wrapper
-//! that can:
+//! An example implements [`LmExample`] on its settings type. The trait gives
+//! only the parts that differ from one model to the next:
 //!
-//! - train one window from a carried cache,
-//! - hop to the inner backend,
-//! - apply the optimizer,
-//! - checkpoint itself,
-//! - sample text.
+//! - the forward of one window, with an optional extra loss,
+//! - the learning rates of an optimizer update,
+//! - an optional extra pass after the backward,
+//! - the sampler.
 //!
-//! The other parts are the same for every model, so they live here. These are
-//! the epoch loops, the metric printing (in nats *and* bits per character),
-//! the checkpoint cadence and the periodic story samples.
+//! [`train_epochs`] holds the parts that are the same for every model:
+//!
+//! - the epoch loop and the training step of each window,
+//! - the metric printing (in nats *and* bits per character),
+//! - the checkpoint cadence and the periodic story samples.
+//!
+//! It trains an [`LmModel`]: the network paired with its example. The pair
+//! also implements Burn's `TrainStep` and `InferenceStep`.
 //!
 //! The outer `train()` reads the configs and builds the model. It stays in the
 //! example, because the model config is there. The corpus knobs
 //! ([`TinyStoriesConfig`], [`Overrides`]) and the dataloaders that they decide
 //! ([`dataloaders`]) do not depend on the model, so they are here.
 //!
+//! # The training step
+//!
+//! The loop trains one window in each training step, in this order:
+//!
+//! 1. The session gives the LR of the training step.
+//! 2. With a VRAM cap, a cleanup of the device memory (see [`vram`]).
+//! 3. The forward of the window from the carried caches
+//!    ([`LmExample::forward_window`]).
+//! 4. One backward of the LM loss of the window, plus its extra loss.
+//! 5. The extra pass ([`LmExample::extra_pass`]), when the example gives one:
+//!    a forward and a backward of its own. Its gradients add to the gradients
+//!    of the window.
+//! 6. With a VRAM cap, the check of the device memory.
+//! 7. [`LmExample::end_training_step`].
+//! 8. The metric updates, then the optimizer update at the rates of
+//!    [`LmExample::learning_rates`].
+//! 9. The log line and the frontier gate. When the run continues, the loop
+//!    detaches the final caches and carries them into the next window.
+//!
+//! The timers of [`prof`] mark these phases. The loop counts the training
+//! windows of one [`train_epochs`] call from 0. It gives the count to the VRAM
+//! cleanup and to the forward.
+//!
 //! # Runs, carried state, and the frontier
 //!
-//! One dataloader item is one **story** (see [`dataset`](super::dataset)).
-//! [`epoch_train`] walks it window by window: this is the *run*. It takes one
-//! training step per window and **carries the final state** into the next
-//! window. So `epoch_train` scores a window from the state that its own prefix
-//! produced, as inference always sees it, not from a zero state. The length of
-//! the run is that of the story, capped by `run_len`.
+//! One dataloader item is one **story** (see [`dataset`](super::dataset)). The
+//! loop walks it window by window: this is the *run*. It takes one training
+//! step per window and **carries the final state** into the next window. So
+//! the loop scores a window from the state that its own prefix produced, as
+//! inference always sees it, not from a zero state. The length of the run is
+//! that of the story, capped by `run_len`.
 //!
 //! The carried state is *earned*. After each window, a [`Frontier`] gate
 //! scores it. When the window fails, the run stops and the loop drops the rest
@@ -46,8 +73,8 @@
 //! in no other window. A model with no markers sees no change, and every loop
 //! here runs the same for it.
 //!
-//! [`LmModel::detach_caches`] detaches the carried cache from the graph. So
-//! gradients never pass from one window to the next. The backward of each
+//! The loop detaches the carried caches from the graph with [`cache_detach`].
+//! So gradients never pass from one window to the next. The backward of each
 //! window frees its activations, so the peak memory is the activations of one
 //! window, however deep the run goes. Backpropagation within the window does
 //! not change.
@@ -82,22 +109,25 @@
 #[cfg(test)]
 mod tests;
 
-use crate::examples::cli::AppArgs;
+use crate::examples::cli::{AppArgs, TrainingStepFlags};
 use crate::examples::device::loader_device;
+use crate::examples::session::{Cadence, Session, TrainingProgress, print_budget_reached};
 use crate::examples::tiny_stories::dataset::{
     BucketedStoriesBatcher, BucketedStoriesDataset, FIRST_LETTER, PackLayout,
     PackedStoriesBatcher, PackedStoriesDataset, Split, TinyStoriesBatch, TinyStoriesBatcher,
     TinyStoriesDataset, VOCAB_SIZE,
 };
-use crate::examples::session::{Cadence, Session, TrainingProgress};
 use crate::examples::training::{TrainingConfig, metric_current};
+use crate::examples::{prof, vram};
+use crate::modules::{CacheTensors, cache_detach};
 use crate::utils::ClassCursors;
-use burn::optim::{GradientsParams, ModuleOptimizer};
+use burn::lr_scheduler::module_lr_scheduler::ModuleLearningRate;
+use burn::optim::{GradientsAccumulator, GradientsParams, ModuleOptimizer};
 use burn::prelude::*;
 use burn::{
     data::dataloader::{DataLoader, DataLoaderBuilder, Progress},
     train::metric::{Adaptor, Metric, MetricMetadata, Numeric},
-    train::{ClassificationOutput, TrainOutput},
+    train::{ClassificationOutput, InferenceStep, TrainOutput, TrainStep},
 };
 
 /// A batched next-character-window dataloader.
@@ -233,7 +263,7 @@ impl Default for FrontierGate {
 }
 
 /// The running state of the gate: the run-depth statistics that
-/// [`epoch_train`] reports (the one number that shows whether the curriculum
+/// [`train_epochs`] reports (the one number that shows whether the curriculum
 /// moves at all).
 #[derive(Debug)]
 pub struct Frontier {
@@ -246,7 +276,7 @@ pub struct Frontier {
 }
 
 impl Frontier {
-    /// A new gate. [`epoch_train`] clears its statistics at the start of each
+    /// A new gate. [`train_epochs`] clears its statistics at the start of each
     /// epoch (see [`reset_stats`](Self::reset_stats)).
     pub fn new(gate: FrontierGate) -> Self {
         Self {
@@ -454,80 +484,186 @@ impl Overrides {
     }
 }
 
-/// The interface that the shared loops need from the language model of an
-/// example.
+/// The parts of the language model of an example that the shared loop needs.
 ///
-/// The wrapper of the example implements it. The wrapper holds the network
-/// and knows its forward path. Because the loops carry state across windows,
-/// it also knows its cache type.
-pub trait LmModel: Sized {
-    /// The inner-backend counterpart used for validation and sampling.
-    type Valid;
+/// The settings type of the example implements it. [`LmModel`] pairs it with
+/// the network. The loop runs the training step and the epochs (see the
+/// [module docs](self)). The example gives only the parts that differ: the
+/// forward of a window, the learning rates of an update, an extra pass and the
+/// sampler.
+pub trait LmExample {
+    /// The network of the example.
+    type Network: Module;
 
-    /// The cache collection of the network, carried from one window of a run
-    /// to the next.
-    type Caches;
+    /// The caches of the network, carried from one window of a run to the
+    /// next. The loop detaches them with [`cache_detach`].
+    type Caches: CacheTensors;
 
-    /// Move to the inner (non-autodiff) backend.
-    fn valid(&self) -> Self::Valid;
-
-    /// Train one window: run it forward from `caches` (`None` ⇒ a zero state),
-    /// score every real position against its next character, and
-    /// back-propagate. Returns the gradients and the **final** state of the
-    /// window.
+    /// The forward of one window from `caches` (`None`: a zero state). Score
+    /// every real position against its next character (see [`lm_output`] and
+    /// [`lm_output_packed`]), and return the **final** state of the window.
+    ///
+    /// `net` is the training network, or its `valid()` copy in a validation.
+    /// One forward serves both. The validation ignores the extra loss.
     ///
     /// `class` is the class-marker cursor of the run, threaded through its
     /// windows in order. It is an offer, not a requirement. A model that
     /// splices markers into the sequence gets them in window `0` and in no
-    /// other window. A model that splices none can pass it straight through
-    /// (or ignore it).
-    fn train_window(
-        &self,
-        batch: TinyStoriesBatch,
-        caches: Option<Self::Caches>,
-        class: &mut ClassCursors,
-    ) -> (TrainOutput<ClassificationOutput>, Self::Caches);
-
-    /// Detach a carried cache from the autodiff graph. Then the backward of the
-    /// next window stops at its own first token. The detach frees no memory:
-    /// the backward of this window frees its activations.
+    /// other window. A model that splices none can ignore it.
     ///
-    /// Implement it with [`cache_detach`](crate::modules::cache_detach). One
-    /// call detaches all the caches of the network. A plain `Tensor::detach`
-    /// gives the same values and the same gradients. The two detaches differ
-    /// on a leaf with `require_grad` and on the device of each tensor (see
-    /// [`cache_detach`](crate::modules::cache_detach)).
-    fn detach_caches(caches: Self::Caches) -> Self::Caches;
-
-    /// The [`train_window`](Self::train_window) counterpart on the inner
-    /// backend: same outputs, no gradients.
-    fn valid_window(
-        valid: &Self::Valid,
+    /// `window` is the index of this training window in the call of
+    /// [`train_epochs`], from 0. It is `None` outside the training loop: in a
+    /// validation, or in a call through Burn's traits.
+    fn forward_window(
+        &self,
+        net: &Self::Network,
         batch: TinyStoriesBatch,
         caches: Option<Self::Caches>,
         class: &mut ClassCursors,
-    ) -> (ClassificationOutput, Self::Caches);
+        window: Option<u64>,
+    ) -> LmWindow<Self::Caches>;
 
-    /// Apply the optimizer update of one training step. Returns the updated
-    /// model.
-    fn optimizer_update(self, optim: &mut ModuleOptimizer, lr: f64, grads: GradientsParams) -> Self;
+    /// The learning rates of one optimizer update, from `lr`, the rate of the
+    /// LR schedule at this training step. Default: `lr` for each parameter.
+    fn learning_rates(&self, lr: f64) -> ModuleLearningRate {
+        lr.into()
+    }
 
-    /// Checkpoint the wrapped network into the artifacts directory.
-    fn save(&self, app_args: &AppArgs);
+    /// The loss of an extra pass, or `None` for no extra pass. The loop calls
+    /// it after the backward of the window, and then runs the backward of this
+    /// loss. The gradients of the two backwards add. `device` is the device of
+    /// the batches. `positions` is the count of the positions of the window
+    /// (batch size · window length). Default: `None`.
+    fn extra_pass(&self, net: &Self::Network, device: &Device, positions: usize) -> Option<Tensor<1>> {
+        let _ = (net, device, positions);
+        None
+    }
 
-    /// Sample `n_chars` characters. With a `prompt`, continue it. With `None`,
-    /// open a story on the terms of the model. This side only asks for an
-    /// unprompted sample and never says how one starts.
+    /// The end of a training step: after the backward of the window and of
+    /// the extra pass, before the metric updates. Default: nothing.
+    fn end_training_step(&self) {}
+
+    /// Sample `n_chars` characters from `net`, a `valid()` network. With a
+    /// `prompt`, continue it. With `None`, open a story on the terms of the
+    /// model. This side only asks for an unprompted sample and never says how
+    /// one starts.
     /// [`sample::generate`](crate::examples::tiny_stories::sample::generate) is
     /// one answer.
     fn generate(
-        valid: &Self::Valid,
+        &self,
+        net: &Self::Network,
         device: &Device,
         prompt: Option<&str>,
         n_chars: usize,
         temperature: f64,
         seed: u64,
     ) -> String;
+}
+
+/// What the forward of one window gives the loop
+/// ([`LmExample::forward_window`]).
+pub struct LmWindow<C> {
+    /// What the metrics read: the LM loss, the logits and the targets.
+    pub output: ClassificationOutput,
+    /// The extra loss of the forward, or `None`. The backward adds it to the
+    /// LM loss. The metrics do not report it.
+    pub extra_loss: Option<Tensor<1>>,
+    /// The final state of the window.
+    pub caches: C,
+}
+
+/// The network of an example, paired with its [`LmExample`]: what
+/// [`train_epochs`] trains. The pair also implements Burn's [`TrainStep`] and
+/// [`InferenceStep`], on one window from a zero state.
+pub struct LmModel<E: LmExample> {
+    /// The network.
+    pub net: E::Network,
+    /// The example: its settings and its parts of the loop.
+    pub example: E,
+}
+
+impl<E: LmExample> TrainStep for LmModel<E> {
+    type Input = TinyStoriesBatch;
+    type Output = ClassificationOutput;
+
+    /// The gradients of one window from a zero state: the part of the training
+    /// step of the loop from the forward to
+    /// [`LmExample::end_training_step`]. The forward gets a new class cursor
+    /// and `window = None`. Returns the gradients and the output of the
+    /// forward.
+    ///
+    /// It has no VRAM cleanup and no VRAM check, because `--max-vram` is a
+    /// flag of the loop ([`TrainingStepFlags`]). It has no optimizer update,
+    /// because in Burn, the caller of `TrainStep::step` (the `Learner`)
+    /// updates the model with the gradients.
+    fn step(&self, batch: TinyStoriesBatch) -> TrainOutput<ClassificationOutput> {
+        window_gradients(self, batch, None, &mut ClassCursors::stream(), None, None).0
+    }
+}
+
+impl<E: LmExample> InferenceStep for LmModel<E> {
+    type Input = TinyStoriesBatch;
+    type Output = ClassificationOutput;
+
+    /// The output of [`LmExample::forward_window`] on one window from a zero
+    /// state, with a new class cursor and `window = None`. For an inference
+    /// with no graph, pair the `valid()` network.
+    fn step(&self, batch: TinyStoriesBatch) -> ClassificationOutput {
+        let LmModel { net, example } = self;
+        example
+            .forward_window(net, batch, None, &mut ClassCursors::stream(), None)
+            .output
+    }
+}
+
+/// The part of the training step of one window (see the [module docs](self))
+/// from the forward to [`LmExample::end_training_step`]. The VRAM cleanup and
+/// the optimizer update are the other parts. With `max_vram_mib`, it checks
+/// the device memory after the backwards. Returns the gradients and the
+/// output, and the final caches of the window.
+fn window_gradients<E: LmExample>(
+    model: &LmModel<E>,
+    batch: TinyStoriesBatch,
+    caches: Option<E::Caches>,
+    class: &mut ClassCursors,
+    window: Option<u64>,
+    max_vram_mib: Option<u64>,
+) -> (TrainOutput<ClassificationOutput>, E::Caches) {
+    let LmModel { net, example } = model;
+    let device = batch.inputs.device();
+    let [batch_size, seq_len, _pair] = batch.inputs.dims();
+    let positions = batch_size * seq_len;
+    let t0 = prof::window_start();
+    let LmWindow {
+        output,
+        extra_loss,
+        caches,
+    } = example.forward_window(net, batch, caches, class, window);
+    let loss = match extra_loss {
+        Some(extra_loss) => output.loss.clone() + extra_loss,
+        None => output.loss.clone(),
+    };
+    let t1 = prof::mark(&device);
+    let mut grads = GradientsParams::from_grads(loss.backward(), net);
+    let t2 = prof::mark(&device);
+    // The extra pass runs after the backward of the window, which frees the
+    // activations of the window. So the peak is that of the larger pass.
+    if let Some(pass_loss) = example.extra_pass(net, &device, positions) {
+        let t3 = prof::mark(&device);
+        let pass_grads = GradientsParams::from_grads(pass_loss.backward(), net);
+        let t4 = prof::mark(&device);
+        let mut sum = GradientsAccumulator::<E::Network>::new();
+        sum.accumulate(net, grads);
+        sum.accumulate(net, pass_grads);
+        grads = sum.grads();
+        prof::extra(t2, t3, t4);
+    }
+    if let Some(max_mib) = max_vram_mib {
+        vram::check(&device, max_mib);
+    }
+    prof::window_end(&device, t0, t1, t2);
+    example.end_training_step();
+    (TrainOutput { grads, item: output }, caches)
 }
 
 /// [`dataloaders_for`] a model that places no constraint on packed rows
@@ -699,235 +835,324 @@ pub const CADENCE: Cadence = Cadence {
     valid_batches: Some(10),
 };
 
-/// Train for (the rest of) one epoch. Walk each story window by window, with
-/// one training step per window. Carry the state into the next window while
-/// `frontier` admits it. Validate, sample and checkpoint at the cadence of the
-/// `session`. Returns the updated model.
+/// Train `model` for the rest of the epochs of `config`. Return the trained
+/// pair.
 ///
-/// The epoch ends early when the budget of the session (the `--max-batches` /
-/// `--max-seconds` caps) is spent. The epoch loop of the caller should then
-/// stop, because [`Session::is_exhausted`] is true. The budget is spent per
-/// **window**, that is, per training step. The position of the session within
-/// the epoch counts batches of stories.
+/// The loop opens the [`Session`] of the invocation ([`AppArgs::session`] at
+/// [`CADENCE`]) and a [`Frontier`]. It runs a validation capped at
+/// [`Cadence::valid_batches`] at epoch 0. Then, for each epoch:
+///
+/// 1. It trains the epoch (see the [module docs](self)). At the cadence of the
+///    session, it also runs a validation, samples a story and saves a
+///    checkpoint.
+/// 2. It saves the model, and the optimizer with the progress.
+/// 3. It runs a full validation.
+/// 4. It stops when the budget of the session is spent.
+///
+/// `progress` is the position to continue from
+/// ([`AppArgs::load_or_save_optim`]). The loop moves each batch to the inner
+/// device of `training_device`, and it runs the validation and the samples
+/// there. `flags` gives the VRAM cap and its cleanup period.
 #[allow(clippy::too_many_arguments)]
-pub fn epoch_train<W: LmModel>(
+pub fn train_epochs<E: LmExample>(
+    mut model: LmModel<E>,
+    config: &TinyStoriesConfig,
+    optim: ModuleOptimizer,
+    progress: TrainingProgress,
     dataloader_train: Dataloader,
     dataloader_valid: Dataloader,
-    mut training_model: W,
-    config: &TinyStoriesConfig,
-    optim: &mut ModuleOptimizer,
-    session: &mut Session,
-    frontier: &mut Frontier,
-    epoch: usize,
     app_args: &AppArgs,
-    valid_device: Device,
-) -> W {
-    let mut loss_metric = burn::train::metric::LossMetric::new();
-    let mut acc_metric = burn::train::metric::AccuracyMetric::new().with_pad_token(PAD_TARGET);
-    let mut iteration_speed_metric = burn::train::metric::IterationSpeedMetric::new();
-    let batches = dataloader_train.num_items().div_ceil(config.train_batch_size());
-    frontier.reset_stats();
+    training_device: &Device,
+    flags: &TrainingStepFlags,
+) -> LmModel<E> {
+    let session = app_args.session(progress, &config.training, CADENCE, dataloader_train.num_items());
+    let mut lm = LmLoop {
+        config,
+        app_args,
+        dataloader_train,
+        dataloader_valid,
+        device: training_device.clone().inner(),
+        flags,
+        optim,
+        session,
+        // One gate serves every epoch. Each epoch clears its depth
+        // statistics.
+        frontier: Frontier::new(config.frontier.clone()),
+        trained_windows: 0,
+    };
 
-    // Training loop: one batch of stories per iteration. Every row advances
-    // through its own story in lockstep, for as many windows as the longest
-    // story spans.
-    for run in dataloader_train
-        .iter()
-        .map(|batch| batch.expect("dataloader batch"))
-        .take(session.batch_limit(batches))
-    {
-        let b = session.begin_batch();
-        // Built on the host by a worker, moved here (see `loader_device`).
-        let run = run.to_device(&valid_device);
-        let [batch_size, _windows_seq_len, _pair] = run.inputs.dims();
-        let windows = run.num_windows();
-        let mut caches: Option<W::Caches> = None;
-        // The run opens here. Window 0 gets what the model splices in front of
-        // a sequence, and the cursor stops every later window from getting it
-        // again. Empty for a model that splices nothing.
-        let mut class = ClassCursors::stream();
-        // Windows trained in this run, and the readouts of the last of them.
-        let mut depth = 0;
-        let mut loss = f64::NAN;
-        let mut lr = f64::NAN;
+    println!("running small initial validation...");
+    let valid_batches = lm.session.cadence().valid_batches;
+    lm.epoch_valid(&model.net.valid(), &model.example, 0, valid_batches);
 
-        for w in 0..windows {
-            let (_training_step, window_lr) = session.begin_training_step(batch_size);
-            lr = window_lr;
+    println!("Starting training...");
+    for epoch in lm.session.epochs(config.training.num_epochs) {
+        model = lm.epoch_train(model, epoch);
+        app_args.save_model(&model.net);
+        app_args.save_optim(&lm.optim, lm.session.progress());
 
-            let (train_output, final_caches) =
-                training_model.train_window(run.window(w), caches.take(), &mut class);
-            let pre_metrics = &train_output.item;
-
-            loss_metric.update(&pre_metrics.adapt(), session.meta()).expect("metric update");
-            acc_metric.update(&pre_metrics.adapt(), session.meta()).expect("metric update");
-            iteration_speed_metric.update(&pre_metrics.adapt(), session.meta()).expect("metric update");
-
-            training_model = training_model.optimizer_update(optim, lr, train_output.grads);
-            depth = w + 1;
-
-            // The gate scores *this* window (`value()` is the last update,
-            // `running_value()` the epoch average). Call it on every window:
-            // window 0 opens the run in its statistics.
-            loss = metric_current(loss_metric.value());
-            let acc = metric_current(acc_metric.value());
-            session.log_train(&[("loss", loss), ("acc", acc), ("window", w as f64)]);
-            let admitted = frontier.admit(w, loss);
-            if !admitted || depth == windows || session.is_exhausted() {
-                break;
-            }
-            // Advance the frontier: keep the values of the state, and drop the
-            // graph that produced them.
-            caches = Some(W::detach_caches(final_caches));
-        }
-
-        // This epoch will not see the windows that the gate dropped. So the LR
-        // schedule (sized in windows, not in runs) skips them too. Otherwise a
-        // stalling frontier would leave the cosine unfinished at the last epoch.
-        session.skip_training_steps(windows - depth);
-
-        println!(
-            "Epoch {}/{}, Batch {b:0>4}/{batches}, Windows {depth}/{windows} (mean {:.2}). \
-             Loss {loss:.4} ({:.3} bits/char), Acc {:0>6.2}, lr {lr:0>6.2e}, it/s {:.2}",
-            epoch,
-            config.training.num_epochs,
-            frontier.mean_depth(),
-            loss / std::f64::consts::LN_2,
-            metric_current(acc_metric.value()),
-            metric_current(iteration_speed_metric.value()),
-        );
-
-        if session.checkpoint_due() {
-            training_model.save(app_args);
-            app_args.save_optim(optim, session.progress());
-        }
-
-        if session.valid_due() {
-            let valid_batches = session.cadence().valid_batches;
-            println!("running validation (batch iteration limit: {valid_batches:?})");
-            let valid_model = training_model.valid();
-            epoch_valid::<W>(
-                std::sync::Arc::clone(&dataloader_valid),
-                &valid_model,
-                &valid_device,
-                config,
-                epoch,
-                valid_batches,
-                session,
-            );
-
-            // Sample a story into a new file for this batch, to watch the
-            // text sharpen from noise into words into sentences. The sampler
-            // gets the same seed every time, so successive samples differ
-            // only by the model.
-            let sample_path = app_args
-                .artifacts_path
-                .join(format!("sample-epoch-{epoch}-batch-{b}.txt"));
-            let sample = W::generate(
-                &valid_model,
-                &valid_device,
-                None,
-                config.sample_chars,
-                config.sample_temperature,
-                config.training.seed,
-            );
-            std::fs::write(&sample_path, &sample).expect("failed to write the sample");
-            println!("--- sample ---\n{sample}\n--- saved to {sample_path:?} ---");
-        }
-
-        if session.is_exhausted() {
+        println!("running full validation...");
+        lm.epoch_valid(&model.net.valid(), &model.example, epoch, None);
+        if lm.session.is_exhausted() {
+            print_budget_reached();
             break;
         }
     }
-
-    // Print the averaged training metrics
-    println!(
-        "Epoch {}/{}, Avg Loss {:.4}, Avg Acc: {}",
-        epoch,
-        config.training.num_epochs,
-        metric_current(loss_metric.running_value()),
-        metric_current(acc_metric.running_value()),
-    );
-    session.end_epoch(batches);
-
-    training_model
+    println!("Training finished.");
+    model
 }
 
-/// Run validation over up to `valid_loop_limit` batches of stories. Report the
-/// average loss (also as bits per character) and the next-character accuracy.
-/// The loop threads the state through each whole story, *ungated*. This is the
-/// one regime that exists, because the validation scores a story as inference
-/// generates it: opened once, and never started again part-way through. The
-/// averages also go to the metrics log of the `session`. This function moves
-/// each batch to `device`, the device of the model.
-#[allow(clippy::too_many_arguments)]
-pub fn epoch_valid<W: LmModel>(
+/// The state of one [`train_epochs`] call, threaded through its epochs.
+struct LmLoop<'a> {
+    config: &'a TinyStoriesConfig,
+    app_args: &'a AppArgs,
+    dataloader_train: Dataloader,
     dataloader_valid: Dataloader,
-    valid_model: &W::Valid,
-    device: &Device,
-    config: &TinyStoriesConfig,
-    epoch: usize,
-    valid_loop_limit: Option<usize>,
-    session: &mut Session,
-) {
-    let valid_loop_limit = valid_loop_limit.unwrap_or(usize::MAX);
-    let valid_num_items = dataloader_valid.num_items();
-    let mut metric_meta = MetricMetadata {
-        progress: Progress::new(0, valid_num_items, None),
-        iteration: Some(0),
-        lr: Some(config.training.lr.get_lr(0).into()),
-    };
+    /// The device of the batches, of the validation and of the samples: the
+    /// inner device of the training device.
+    device: Device,
+    /// The loop reads `--max-vram` and its cleanup period.
+    flags: &'a TrainingStepFlags,
+    optim: ModuleOptimizer,
+    session: Session,
+    frontier: Frontier,
+    /// The training windows of this call so far: the index of the next one.
+    trained_windows: u64,
+}
 
-    let mut loss_metric = PerCharLoss::default();
-    let mut acc_metric = burn::train::metric::AccuracyMetric::new().with_pad_token(PAD_TARGET);
+impl LmLoop<'_> {
+    /// Train for (the rest of) one epoch. Walk each story window by window,
+    /// with one training step per window. Carry the state into the next
+    /// window while the frontier admits it. At the cadence of the session, run
+    /// a validation, sample a story and save a checkpoint. Returns the updated
+    /// model.
+    ///
+    /// The epoch ends early when the budget of the session (the
+    /// `--max-batches` / `--max-seconds` caps) is spent. Then
+    /// [`Session::is_exhausted`] is true, and [`train_epochs`] stops. The
+    /// budget is spent per **window**, that is, per training step. The
+    /// position of the session within the epoch counts batches of stories.
+    fn epoch_train<E: LmExample>(&mut self, mut model: LmModel<E>, epoch: usize) -> LmModel<E> {
+        let config = self.config;
+        let mut loss_metric = burn::train::metric::LossMetric::new();
+        let mut acc_metric = burn::train::metric::AccuracyMetric::new().with_pad_token(PAD_TARGET);
+        let mut iteration_speed_metric = burn::train::metric::IterationSpeedMetric::new();
+        let dataloader_train = std::sync::Arc::clone(&self.dataloader_train);
+        let batches = dataloader_train.num_items().div_ceil(config.train_batch_size());
+        self.frontier.reset_stats();
 
-    // validation loop
-    let mut batches = 0;
-    for run in dataloader_valid
-        .iter()
-        .map(|batch| batch.expect("dataloader batch"))
-        .take(valid_loop_limit)
-    {
-        batches += 1;
-        let run = run.to_device(device);
-        let [batch_size, _windows_seq_len, _pair] = run.inputs.dims();
-        let mut caches: Option<W::Caches> = None;
-        let mut class = ClassCursors::stream();
+        // Training loop: one batch of stories per iteration. Every row
+        // advances through its own story in lockstep, for as many windows as
+        // the longest story spans.
+        for run in dataloader_train
+            .iter()
+            .map(|batch| batch.expect("dataloader batch"))
+            .take(self.session.batch_limit(batches))
+        {
+            let b = self.session.begin_batch();
+            // Built on the host by a worker, moved here (see `loader_device`).
+            let run = run.to_device(&self.device);
+            let [batch_size, _windows_seq_len, _pair] = run.inputs.dims();
+            let windows = run.num_windows();
+            let mut caches: Option<E::Caches> = None;
+            // The run opens here. Window 0 gets what the model splices in
+            // front of a sequence, and the cursor stops every later window
+            // from getting it again. Empty for a model that splices nothing.
+            let mut class = ClassCursors::stream();
+            // Windows trained in this run, and the readouts of the last of
+            // them.
+            let mut depth = 0;
+            let mut loss = f64::NAN;
+            let mut lr = f64::NAN;
 
-        for w in 0..run.num_windows() {
-            metric_meta.iteration = Some(metric_meta.iteration.unwrap() + 1);
-            metric_meta.progress.items_processed += batch_size;
+            for w in 0..windows {
+                let (_training_step, window_lr) = self.session.begin_training_step(batch_size);
+                lr = window_lr;
+                let window = self.trained_windows;
+                self.trained_windows += 1;
+                if self.flags.max_vram_mib.is_some() {
+                    vram::cleanup(&self.device, window, self.flags.vram_cleanup_every);
+                }
 
-            let (output, final_caches) =
-                W::valid_window(valid_model, run.window(w), caches.take(), &mut class);
-            loss_metric.update(&output);
-            acc_metric.update(&output.adapt(), &metric_meta).expect("metric update");
-            caches = Some(final_caches);
+                let (TrainOutput { grads, item }, final_caches) = window_gradients(
+                    &model,
+                    run.window(w),
+                    caches.take(),
+                    &mut class,
+                    Some(window),
+                    self.flags.max_vram_mib,
+                );
+
+                let meta = self.session.meta();
+                loss_metric.update(&item.adapt(), meta).expect("metric update");
+                acc_metric.update(&item.adapt(), meta).expect("metric update");
+                iteration_speed_metric.update(&item.adapt(), meta).expect("metric update");
+
+                let t3 = prof::opt_start();
+                model.net = self.optim.step(model.example.learning_rates(lr), model.net, grads);
+                prof::opt_end(t3);
+                depth = w + 1;
+
+                // The gate scores *this* window (`value()` is the last update,
+                // `running_value()` the epoch average). Call it on every
+                // window: window 0 opens the run in its statistics.
+                loss = metric_current(loss_metric.value());
+                let acc = metric_current(acc_metric.value());
+                self.session.log_train(&[("loss", loss), ("acc", acc), ("window", w as f64)]);
+                let admitted = self.frontier.admit(w, loss);
+                if !admitted || depth == windows || self.session.is_exhausted() {
+                    break;
+                }
+                // Advance the frontier: keep the values of the state, and drop
+                // the graph that produced them.
+                caches = Some(cache_detach(final_caches));
+            }
+
+            // This epoch will not see the windows that the gate dropped. So the
+            // LR schedule (sized in windows, not in runs) skips them too.
+            // Otherwise a stalling frontier would leave the cosine unfinished
+            // at the last epoch.
+            self.session.skip_training_steps(windows - depth);
+
+            println!(
+                "Epoch {}/{}, Batch {b:0>4}/{batches}, Windows {depth}/{windows} (mean {:.2}). \
+                 Loss {loss:.4} ({:.3} bits/char), Acc {:0>6.2}, lr {lr:0>6.2e}, it/s {:.2}",
+                epoch,
+                config.training.num_epochs,
+                self.frontier.mean_depth(),
+                loss / std::f64::consts::LN_2,
+                metric_current(acc_metric.value()),
+                metric_current(iteration_speed_metric.value()),
+            );
+
+            if self.session.checkpoint_due() {
+                self.app_args.save_model(&model.net);
+                self.app_args.save_optim(&self.optim, self.session.progress());
+            }
+
+            if self.session.valid_due() {
+                let valid_batches = self.session.cadence().valid_batches;
+                println!("running validation (batch iteration limit: {valid_batches:?})");
+                let valid_net = model.net.valid();
+                self.epoch_valid(&valid_net, &model.example, epoch, valid_batches);
+
+                // Sample a story into a new file for this batch, to watch the
+                // text sharpen from noise into words into sentences. The
+                // sampler gets the same seed every time, so successive samples
+                // differ only by the model.
+                let sample_path = self
+                    .app_args
+                    .artifacts_path
+                    .join(format!("sample-epoch-{epoch}-batch-{b}.txt"));
+                let sample = model.example.generate(
+                    &valid_net,
+                    &self.device,
+                    None,
+                    config.sample_chars,
+                    config.sample_temperature,
+                    config.training.seed,
+                );
+                std::fs::write(&sample_path, &sample).expect("failed to write the sample");
+                println!("--- sample ---\n{sample}\n--- saved to {sample_path:?} ---");
+            }
+
+            if self.session.is_exhausted() {
+                break;
+            }
         }
+
+        // Print the averaged training metrics
+        println!(
+            "Epoch {}/{}, Avg Loss {:.4}, Avg Acc: {}",
+            epoch,
+            config.training.num_epochs,
+            metric_current(loss_metric.running_value()),
+            metric_current(acc_metric.running_value()),
+        );
+        self.session.end_epoch(batches);
+
+        model
     }
 
-    // Print the averaged validation metrics.
-    let loss = loss_metric.value();
-    let bits = loss / std::f64::consts::LN_2;
-    let primary_bits = loss_metric.primary() / std::f64::consts::LN_2;
-    let case_bits = bits - primary_bits;
-    let acc = metric_current(acc_metric.running_value());
-    session.log_valid(
-        "valid",
-        &[
-            ("loss", loss),
-            ("bits", bits),
-            ("primary_bits", primary_bits),
-            ("case_bits", case_bits),
-            ("acc", acc),
-            ("batches", batches as f64),
-        ],
-    );
-    println!(
-        "Epoch {}/{}, Avg Valid Loss {loss:.4} ({bits:.3} bits/char: primary {primary_bits:.3} \
-         + case {case_bits:.3}), Avg Valid Acc: {acc}",
-        epoch, config.training.num_epochs,
-    );
+    /// Run validation over up to `valid_loop_limit` batches of stories, on
+    /// `net`, a `valid()` network. Report the average loss (also as bits per
+    /// character) and the next-character accuracy. The loop threads the state
+    /// through each whole story, *ungated*. This is the one regime that
+    /// exists, because the validation scores a story as inference generates
+    /// it: opened once, and never started again part-way through. The averages
+    /// also go to the metrics log of the session.
+    fn epoch_valid<E: LmExample>(
+        &mut self,
+        net: &E::Network,
+        example: &E,
+        epoch: usize,
+        valid_loop_limit: Option<usize>,
+    ) {
+        let config = self.config;
+        let dataloader_valid = std::sync::Arc::clone(&self.dataloader_valid);
+        let valid_loop_limit = valid_loop_limit.unwrap_or(usize::MAX);
+        let valid_num_items = dataloader_valid.num_items();
+        let mut metric_meta = MetricMetadata {
+            progress: Progress::new(0, valid_num_items, None),
+            iteration: Some(0),
+            lr: Some(config.training.lr.get_lr(0).into()),
+        };
+
+        let mut loss_metric = PerCharLoss::default();
+        let mut acc_metric = burn::train::metric::AccuracyMetric::new().with_pad_token(PAD_TARGET);
+
+        // validation loop
+        let mut batches = 0;
+        for run in dataloader_valid
+            .iter()
+            .map(|batch| batch.expect("dataloader batch"))
+            .take(valid_loop_limit)
+        {
+            batches += 1;
+            let run = run.to_device(&self.device);
+            let [batch_size, _windows_seq_len, _pair] = run.inputs.dims();
+            let mut caches: Option<E::Caches> = None;
+            let mut class = ClassCursors::stream();
+
+            for w in 0..run.num_windows() {
+                metric_meta.iteration = Some(metric_meta.iteration.unwrap() + 1);
+                metric_meta.progress.items_processed += batch_size;
+
+                // The validation ignores the extra loss.
+                let LmWindow {
+                    output,
+                    caches: final_caches,
+                    ..
+                } = example.forward_window(net, run.window(w), caches.take(), &mut class, None);
+                loss_metric.update(&output);
+                acc_metric.update(&output.adapt(), &metric_meta).expect("metric update");
+                caches = Some(final_caches);
+            }
+        }
+
+        // Print the averaged validation metrics.
+        let loss = loss_metric.value();
+        let bits = loss / std::f64::consts::LN_2;
+        let primary_bits = loss_metric.primary() / std::f64::consts::LN_2;
+        let case_bits = bits - primary_bits;
+        let acc = metric_current(acc_metric.running_value());
+        self.session.log_valid(
+            "valid",
+            &[
+                ("loss", loss),
+                ("bits", bits),
+                ("primary_bits", primary_bits),
+                ("case_bits", case_bits),
+                ("acc", acc),
+                ("batches", batches as f64),
+            ],
+        );
+        println!(
+            "Epoch {}/{}, Avg Valid Loss {loss:.4} ({bits:.3} bits/char: primary {primary_bits:.3} \
+             + case {case_bits:.3}), Avg Valid Acc: {acc}",
+            epoch, config.training.num_epochs,
+        );
+    }
 }
 
 /// The next-character cross-entropy for one window of a batch of stories.

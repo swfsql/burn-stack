@@ -91,8 +91,8 @@ pub fn window_end(device: &Device, t0: Instant, t1: Instant, t2: Instant) {
     }
 }
 
-/// An extra pass of the window (an auxiliary loss after the main backward):
-/// add `t2..t3` to `fwd` and `t3..t4` to `bwd`.
+/// An extra pass (a forward and a backward on a batch of its own, after the
+/// backward of the window): add `t2..t3` to `fwd` and `t3..t4` to `bwd`.
 pub fn extra(t2: Instant, t3: Instant, t4: Instant) {
     if let Some(state) = STATE.get() {
         let mut s = state.lock().unwrap();

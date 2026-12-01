@@ -171,7 +171,7 @@ src/
    ├─ device.rs        the dtype setup, loader_device, batch_float/batch_int
    ├─ prof.rs          the phase timers of a training step
    ├─ mnist/           dataset, classify (the epoch loops), render
-   └─ tiny_stories/    dataset (packing, buckets), lm (the LM loops), sample
+   └─ tiny_stories/    dataset (packing, buckets), lm (the LM loop, LmExample), sample
 scripts/setup-box.sh   creates the box directories of each `docs/box.tsv`
 scripts/check.sh       the check of this repo, also run by CI
 scripts/coverage.py    the coverage of `src/` by the lib tests, and its compare with a base (a gate)

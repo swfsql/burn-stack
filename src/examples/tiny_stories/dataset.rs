@@ -51,8 +51,9 @@
 //! [`lm_output`](super::lm::lm_output) for the one hook that this side offers.
 //!
 //! A story (303–4,149 characters, median 724) is longer than one
-//! back-propagation window. So [`lm::epoch_train`](super::lm::epoch_train)
-//! walks it in **windows** of `seq_len` tokens, and carries the recurrent
+//! back-propagation window. So the loop of
+//! [`lm::train_epochs`](super::lm::train_epochs) walks it in **windows** of
+//! `seq_len` tokens, and carries the recurrent
 //! state across them: this is the *run*. Its length comes from the data,
 //! capped by `run_len`. The frontier gate can end it early.
 //!
@@ -533,8 +534,8 @@ impl TinyStoriesBatch {
     }
 
     /// The windows that the batch spans: those of its longest story. This is
-    /// also the length of the run that [`epoch_train`](super::lm::epoch_train)
-    /// walks.
+    /// also the length of the run that the loop of
+    /// [`train_epochs`](super::lm::train_epochs) walks.
     pub fn num_windows(&self) -> usize {
         self.inputs.dims()[1] / self.seq_len
     }
