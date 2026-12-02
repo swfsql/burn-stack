@@ -6,6 +6,7 @@
 //! the panic of a breach comes from that breach.
 
 use super::*;
+use crate::modules::bidi::{BidiBlockConfig, OutputMergeConfig};
 use crate::reference::{RefBlock, RefBlockConfig, RefCache, RefUntied};
 use burn::config::Config;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,6 +23,39 @@ fn ref_configs() -> Vec<RefBlockConfig> {
         RefBlockConfig::new(D_MODEL).with_reset_align(4),
         RefBlockConfig::new(D_MODEL).with_untied(vec![RefUntied::Decay, RefUntied::GateProj]),
     ]
+}
+
+/// The [`BidiBlockConfig`] settings over [`RefBlock`] that each contract on
+/// [`Block`] runs on. Each pair of the merge, the shared block and the untied
+/// inner block has each of its four combinations once.
+fn bidi_configs() -> Vec<BidiBlockConfig<RefBlockConfig>> {
+    let tied = RefBlockConfig::new(D_MODEL);
+    let untied = RefBlockConfig::new(D_MODEL).with_untied(vec![RefUntied::Decay, RefUntied::GateProj]);
+    vec![
+        BidiBlockConfig::new(tied.clone(), OutputMergeConfig::Mean),
+        BidiBlockConfig::new(untied.clone(), OutputMergeConfig::CatLinear),
+        BidiBlockConfig::new(untied, OutputMergeConfig::Mean).with_shared_block(true),
+        BidiBlockConfig::new(tied, OutputMergeConfig::CatLinear).with_shared_block(true),
+    ]
+}
+
+/// A bidirectional block is a block and not a causal block. It keeps each
+/// contract on [`Block`], with each merge, with a shared block or with two
+/// inner blocks, and around a tied or an untied inner block.
+#[test]
+fn bidi_blocks_keep_the_contracts_on_block() {
+    for config in bidi_configs() {
+        padded_rows_equal_each_row_alone(&config, (), TOL);
+        record_round_trip_keeps_the_block(&config, (), TOL);
+        json_round_trip_keeps_the_config(&config, (), TOL);
+        cache_traversal_moves_every_field(&config, (), TOL);
+        untied_stack_equals_the_stack_of_its_application_views(&config, (), TOL);
+        cut_keeps_the_outputs_and_the_caches(&config, (), TOL);
+        #[cfg(feature = "optim")]
+        muon_projections_name_existing_rank_2_weights(&config, (), TOL);
+        #[cfg(feature = "optim")]
+        muon_projections_select_only_weights_of_the_block(&config, (), TOL);
+    }
 }
 
 /// The contract that a [`BrokenBlock`] breaks.
