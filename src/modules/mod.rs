@@ -164,7 +164,7 @@ pub trait Block: Module + burn::module::ModuleDisplay {
 ///
 /// The step, the prime and the packed rows of each container need it. The
 /// H-Net needs it for each call: its router reads the previous token, and
-/// it decodes with the step. A family implements both traits.
+/// it decodes with the step. A family implements both traits (ADR-0011).
 pub trait CausalBlock: Block {
     /// The step: the recurrent call over one token of each row, for decode.
     fn block_step(&self, x: Tensor<2>, cache: Self::Cache) -> (Tensor<2>, Self::Cache);
