@@ -4,7 +4,7 @@
 //! rows. A packed batch fills each row with whole sequences instead. Each
 //! sequence of a packed row is a **segment**, and it starts at a **reset**.
 //! There, every block starts again from its **origin**: the cache that each
-//! segment starts from (see [`Block::block_forward_packed`]).
+//! segment starts from (see [`CausalBlock::block_forward_packed`]).
 //! A container gives the zero cache when the caller gives no origin. So each
 //! segment gives the outputs that it gives alone from the origin.
 //!
@@ -17,13 +17,13 @@
 //! is at the first slot. The shapes stay fixed.
 //!
 //! A block accepts a reset only at the multiples of its **reset alignment**
-//! ([`Block::reset_align`]), for example at the start of a chunk. The caller
-//! that packs the rows puts the resets there, and [`Packed::from_starts`]
-//! checks each start. The positions after the last segment of a row are free.
-//! They reach only the returned cache.
+//! ([`CausalBlock::reset_align`]), for example at the start of a chunk. The
+//! caller that packs the rows puts the resets there, and
+//! [`Packed::from_starts`] checks each start. The positions after the last
+//! segment of a row are free. They reach only the returned cache.
 //!
-//! [`Block::block_forward_packed`]: crate::modules::Block::block_forward_packed
-//! [`Block::reset_align`]: crate::modules::Block::reset_align
+//! [`CausalBlock::block_forward_packed`]: crate::modules::CausalBlock::block_forward_packed
+//! [`CausalBlock::reset_align`]: crate::modules::CausalBlock::reset_align
 
 use burn::prelude::*;
 
@@ -47,7 +47,7 @@ impl Packed {
     /// The layout of a batch whose rows have `sequence` positions each.
     /// `starts[b]` holds the first position of each segment of row `b`, and
     /// each segment opens with `lead` slots. `align` is the reset alignment
-    /// of the block (see [`Block::reset_align`]).
+    /// of the block (see [`CausalBlock::reset_align`]).
     ///
     /// # Panics
     /// - If a start is not a multiple of `align`.
@@ -55,7 +55,7 @@ impl Packed {
     /// - If the opening slots of a segment reach the next start or the end
     ///   of the row.
     ///
-    /// [`Block::reset_align`]: crate::modules::Block::reset_align
+    /// [`CausalBlock::reset_align`]: crate::modules::CausalBlock::reset_align
     pub fn from_starts(
         starts: &[Vec<usize>],
         align: usize,

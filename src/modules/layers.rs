@@ -334,6 +334,125 @@ where
         self.forward_padded(x, caches, options, class, pad.map(Padding::new))
     }
 
+    /// [`Self::forward`] with the padding already tracked. A container that
+    /// splices its own markers below this stack calls this.
+    pub(crate) fn forward_padded(
+        &self,
+        x: Tensor<3>,
+        caches: Option<Vec<M::Cache>>,
+        options: M::Options,
+        class: Option<&mut ClassCursors>,
+        padding: Option<Padding>,
+    ) -> (Tensor<3>, Vec<M::Cache>) {
+        self.forward_rows(x, caches, options, class, padding, None)
+    }
+
+    /// One layer of the stack, over a padded batch or over packed rows.
+    /// Packed rows come with the origin of the layer and the packed forward
+    /// of a layer.
+    fn run_layer(
+        layer: &Layer<M>,
+        x: Tensor<3>,
+        cache: M::Cache,
+        options: M::Options,
+        padding: Option<&Padding>,
+        packed_origin: Option<(&Packed, M::Cache, LayerForwardPacked<M>)>,
+    ) -> (Tensor<3>, M::Cache) {
+        match packed_origin {
+            None => layer.forward(x, cache, options, padding),
+            Some((packed, origin, forward_packed)) => forward_packed(layer, x, cache, origin, options, packed),
+        }
+    }
+
+    /// Where the residual join of virtual layer `i` of `n` runs.
+    fn join_at(&self, i: usize, n: usize) -> JoinAt {
+        JoinAt {
+            virtual_idx: i,
+            real_idx: self.real_idx(i),
+            first: self.ignore_first_residual && i == 0,
+            last: self.ignore_last_residual && i + 1 == n,
+        }
+    }
+
+    /// The loop of [`Self::forward_padded`] and [`Self::forward_packed`]. The
+    /// window is one [`ResidualStreams`]. `packed` rows come with one origin
+    /// for each virtual layer, and with the packed forward of a layer. They
+    /// take no padding, and their class latents are already in their opening
+    /// slots.
+    fn forward_rows(
+        &self,
+        x: Tensor<3>,
+        caches: Option<Vec<M::Cache>>,
+        options: M::Options,
+        class: Option<&mut ClassCursors>,
+        padding: Option<Padding>,
+        packed: Option<(&Packed, Vec<M::Cache>, LayerForwardPacked<M>)>,
+    ) -> (Tensor<3>, Vec<M::Cache>) {
+        let n = self.n_virtual_count();
+        // No cursors ⇒ this one call covers the whole sequence.
+        let mut whole = ClassCursors::new(x.dims()[1]);
+        let class = class.unwrap_or(&mut whole);
+
+        let (x, padding) = match packed {
+            None => self.insert_latents(x, padding, class),
+            Some(_) => {
+                assert!(padding.is_none(), "packed rows take no padding");
+                (x, None)
+            }
+        };
+        let caches = caches.unwrap_or_else(|| self.zero_caches(x.dims()[0], &x.device()));
+        assert_eq!(caches.len(), n, "one cache per virtual layer");
+        let (packed, mut origins) = match packed {
+            Some((packed, origins, forward_packed)) => (Some((packed, forward_packed)), Some(origins.into_iter())),
+            None => (None, None),
+        };
+        let mut hop = BackendHop::new(self, n);
+        let mut values = vec![self.residuals.seed::<3, 4>(x)];
+        let apps = self.applications();
+        let mut advanced = Vec::with_capacity(n);
+
+        // `i` is the virtual-layer index (layer schedule, cut, residual flags).
+        for (i, cache) in caches.into_iter().enumerate() {
+            let at = self.join_at(i, n);
+            // The origin of this layer, on the backend of the layer.
+            let packed_origin = packed.map(|(packed, forward_packed)| {
+                let origin = origins.as_mut().and_then(Iterator::next).expect("one origin per virtual layer");
+                (packed, hop.to_layer(i, origin), forward_packed)
+            });
+            let (next, cache) = hop.layer(i, values, cache, |stack, mut values, cache| {
+                // The layer as its own application sees it, if the layer
+                // unties anything.
+                let layer = stack.real_layers[at.real_idx].application(apps.index[i]);
+                let value = values.pop().expect("the window is one value");
+                let (value, cache) = stack.residuals.join(value, at, |x| {
+                    Self::run_layer(&layer, x, cache, options.clone(), padding.as_ref(), packed_origin)
+                });
+                (vec![value], cache)
+            });
+            values = next;
+            advanced.push(cache);
+        }
+        let x = hop.finish(values).pop().expect("the window is one value");
+        (x, advanced)
+    }
+}
+
+/// [`Layer::forward_packed`] as a function pointer. Only a causal block takes
+/// packed rows. So [`Layers::forward_packed`] gives this function to the loop
+/// of [`Layers::forward_rows`], and that loop needs only a [`Block`].
+type LayerForwardPacked<M> = fn(
+    &Layer<M>,
+    Tensor<3>,
+    <M as Block>::Cache,
+    <M as Block>::Cache,
+    <M as Block>::Options,
+    &Packed,
+) -> (Tensor<3>, <M as Block>::Cache);
+
+impl<M: CausalBlock> Layers<M>
+where
+    M::Options: Clone,
+{
     /// [`Self::forward`] over packed rows (see [`crate::utils::packing`]). At
     /// each reset of `packed` in row `b`, each virtual layer starts again from
     /// row `b` of its origin. The positions before the first reset of a row
@@ -380,107 +499,7 @@ where
         };
         let origins = origins.unwrap_or_else(|| self.zero_caches(x.dims()[0], &x.device()));
         assert_eq!(origins.len(), self.n_virtual_count(), "one origin per virtual layer");
-        self.forward_rows(x, caches, options, None, None, Some((&packed, origins)))
-    }
-
-    /// [`Self::forward`] with the padding already tracked. A container that
-    /// splices its own markers below this stack calls this.
-    pub(crate) fn forward_padded(
-        &self,
-        x: Tensor<3>,
-        caches: Option<Vec<M::Cache>>,
-        options: M::Options,
-        class: Option<&mut ClassCursors>,
-        padding: Option<Padding>,
-    ) -> (Tensor<3>, Vec<M::Cache>) {
-        self.forward_rows(x, caches, options, class, padding, None)
-    }
-
-    /// One layer of the stack, over a padded batch, or over packed rows with
-    /// the origin of the layer.
-    fn run_layer(
-        layer: &Layer<M>,
-        x: Tensor<3>,
-        cache: M::Cache,
-        options: M::Options,
-        padding: Option<&Padding>,
-        packed_origin: Option<(&Packed, M::Cache)>,
-    ) -> (Tensor<3>, M::Cache) {
-        match packed_origin {
-            None => layer.forward(x, cache, options, padding),
-            Some((packed, origin)) => layer.forward_packed(x, cache, origin, options, packed),
-        }
-    }
-
-    /// Where the residual join of virtual layer `i` of `n` runs.
-    fn join_at(&self, i: usize, n: usize) -> JoinAt {
-        JoinAt {
-            virtual_idx: i,
-            real_idx: self.real_idx(i),
-            first: self.ignore_first_residual && i == 0,
-            last: self.ignore_last_residual && i + 1 == n,
-        }
-    }
-
-    /// The loop of [`Self::forward_padded`] and [`Self::forward_packed`]. The
-    /// window is one [`ResidualStreams`]. `packed` rows come with one origin
-    /// for each virtual layer. They take no padding, and their class latents
-    /// are already in their opening slots.
-    fn forward_rows(
-        &self,
-        x: Tensor<3>,
-        caches: Option<Vec<M::Cache>>,
-        options: M::Options,
-        class: Option<&mut ClassCursors>,
-        padding: Option<Padding>,
-        packed: Option<(&Packed, Vec<M::Cache>)>,
-    ) -> (Tensor<3>, Vec<M::Cache>) {
-        let n = self.n_virtual_count();
-        // No cursors ⇒ this one call covers the whole sequence.
-        let mut whole = ClassCursors::new(x.dims()[1]);
-        let class = class.unwrap_or(&mut whole);
-
-        let (x, padding) = match packed {
-            None => self.insert_latents(x, padding, class),
-            Some(_) => {
-                assert!(padding.is_none(), "packed rows take no padding");
-                (x, None)
-            }
-        };
-        let caches = caches.unwrap_or_else(|| self.zero_caches(x.dims()[0], &x.device()));
-        assert_eq!(caches.len(), n, "one cache per virtual layer");
-        let (packed, mut origins) = match packed {
-            Some((packed, origins)) => (Some(packed), Some(origins.into_iter())),
-            None => (None, None),
-        };
-        let mut hop = BackendHop::new(self, n);
-        let mut values = vec![self.residuals.seed::<3, 4>(x)];
-        let apps = self.applications();
-        let mut advanced = Vec::with_capacity(n);
-
-        // `i` is the virtual-layer index (layer schedule, cut, residual flags).
-        for (i, cache) in caches.into_iter().enumerate() {
-            let at = self.join_at(i, n);
-            // The origin of this layer, on the backend of the layer.
-            let packed_origin = packed.map(|packed| {
-                let origin = origins.as_mut().and_then(Iterator::next).expect("one origin per virtual layer");
-                (packed, hop.to_layer(i, origin))
-            });
-            let (next, cache) = hop.layer(i, values, cache, |stack, mut values, cache| {
-                // The layer as its own application sees it, if the layer
-                // unties anything.
-                let layer = stack.real_layers[at.real_idx].application(apps.index[i]);
-                let value = values.pop().expect("the window is one value");
-                let (value, cache) = stack.residuals.join(value, at, |x| {
-                    Self::run_layer(&layer, x, cache, options.clone(), padding.as_ref(), packed_origin)
-                });
-                (vec![value], cache)
-            });
-            values = next;
-            advanced.push(cache);
-        }
-        let x = hop.finish(values).pop().expect("the window is one value");
-        (x, advanced)
+        self.forward_rows(x, caches, options, None, None, Some((&packed, origins, Layer::forward_packed)))
     }
 
     /// The step of one token through every virtual layer.

@@ -47,6 +47,9 @@
 //! has its own [`BlockConfig`] (so its own width) and its own
 //! [`NetworkShape`] (virtual layers, MLP, residuals, …). See [`HNetShape`].
 //!
+//! Both blocks are causal blocks ([`CausalBlock`]), also for `forward`. The
+//! router reads the previous token, and `step` decodes.
+//!
 //! ## Execution
 //!
 //! - `forward` takes a right-padded batch, like every container of this
@@ -94,7 +97,7 @@ pub use network::HNetVocabNetwork;
 pub use routing::{Router, RouterCache, Routing};
 pub use shape::{HNetShape, HNetStageShape, HNetVocabShape};
 
-use crate::modules::{Block, Layers, RmsNorm};
+use crate::modules::{CausalBlock, Layers, RmsNorm};
 use burn::module::Param;
 use burn::nn::Linear;
 use burn::prelude::*;
@@ -212,7 +215,7 @@ impl<M: Module> HNetMain<M> {
     }
 }
 
-impl<M: Block> HNetMain<M>
+impl<M: CausalBlock> HNetMain<M>
 where
     M::Options: Clone,
 {
@@ -248,7 +251,7 @@ impl<E: Module, M: Module> HNet<E, M> {
     }
 }
 
-impl<E: Block, M: Block> HNet<E, M>
+impl<E: CausalBlock, M: CausalBlock> HNet<E, M>
 where
     E::Options: Clone,
     M::Options: Clone,

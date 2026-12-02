@@ -112,6 +112,21 @@ where
         (x, caches)
     }
 
+    /// The output head: the optional [`Self::norm_f`], then [`Self::out_proj`].
+    /// Rank-generic, so every call path (sequence and single-token) shares it.
+    fn head<const D: usize>(&self, x: Tensor<D>) -> Tensor<D> {
+        let x = match &self.norm_f {
+            Some(norm) => norm.forward(x),
+            None => x,
+        };
+        self.out_proj.forward(x)
+    }
+}
+
+impl<M: CausalBlock> LatentNetwork<M>
+where
+    M::Options: Clone,
+{
     /// The step of one token (`[batch, input_size]` → `[batch, output_size]`).
     ///
     /// `class` drives both marker levels at once: the [`Self::class_tokens`] of
@@ -242,16 +257,6 @@ where
         };
         (self.head(x), caches)
     }
-
-    /// The output head: the optional [`Self::norm_f`], then [`Self::out_proj`].
-    /// Rank-generic, so every call path (sequence and single-token) shares it.
-    fn head<const D: usize>(&self, x: Tensor<D>) -> Tensor<D> {
-        let x = match &self.norm_f {
-            Some(norm) => norm.forward(x),
-            None => x,
-        };
-        self.out_proj.forward(x)
-    }
 }
 
 /// Plain factory for [`LatentNetwork`].
@@ -356,6 +361,24 @@ where
         (self.apply_heads(x), caches)
     }
 
+    /// Embed token pairs `[batch, sequence, 2]` → `[batch, sequence, d_model]`:
+    /// the embedding of the id, plus [`flag_embedding`](Self::flag_embedding)
+    /// where the flag is 1.
+    fn embed(&self, x: Tensor<3, Int>) -> Tensor<3> {
+        embed_pairs(&self.embedding, &self.flag_embedding, x)
+    }
+
+    /// Project `[batch, sequence, d_model]` → `[batch, sequence, padded_vocab
+    /// + 1]`: the vocab logits, then the flag logit.
+    fn apply_heads(&self, x: Tensor<3>) -> Tensor<3> {
+        apply_vocab_heads(&self.embedding, self.lm_head.as_ref(), &self.flag_head, x)
+    }
+}
+
+impl<M: CausalBlock> VocabNetwork<M>
+where
+    M::Options: Clone,
+{
     /// [`Self::forward`] over packed rows: token pairs `[batch, sequence, 2]` →
     /// logits `[batch, sequence, padded_vocab + 1]`. At each reset in row `b`,
     /// each virtual layer starts again from row `b` of its origin in
@@ -416,19 +439,6 @@ where
             self.apply_heads(x.unsqueeze_dim(1)).squeeze_dim(1)
         });
         (logits, caches)
-    }
-
-    /// Embed token pairs `[batch, sequence, 2]` → `[batch, sequence, d_model]`:
-    /// the embedding of the id, plus [`flag_embedding`](Self::flag_embedding)
-    /// where the flag is 1.
-    fn embed(&self, x: Tensor<3, Int>) -> Tensor<3> {
-        embed_pairs(&self.embedding, &self.flag_embedding, x)
-    }
-
-    /// Project `[batch, sequence, d_model]` → `[batch, sequence, padded_vocab
-    /// + 1]`: the vocab logits, then the flag logit.
-    fn apply_heads(&self, x: Tensor<3>) -> Tensor<3> {
-        apply_vocab_heads(&self.embedding, self.lm_head.as_ref(), &self.flag_head, x)
     }
 }
 

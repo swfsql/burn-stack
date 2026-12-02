@@ -39,7 +39,7 @@
 mod tests;
 
 use crate::examples::tiny_stories::dataset::{FIRST_LETTER, VOCAB, VOCAB_SIZE, pair, unpair};
-use crate::modules::{Block, CacheTensors, VocabNetwork};
+use crate::modules::{CacheTensors, CausalBlock, VocabNetwork};
 use crate::utils::capture::{CapturedStep, WARMUP_STEPS};
 use crate::utils::{ClassCursors, upcast};
 use burn::prelude::*;
@@ -75,7 +75,7 @@ use std::rc::Rc;
 ///
 /// Returns only the generated characters, not the prompt.
 #[allow(clippy::too_many_arguments)]
-pub fn generate<M: Block>(
+pub fn generate<M: CausalBlock>(
     model: &VocabNetwork<M>,
     device: &Device,
     options: M::Options,

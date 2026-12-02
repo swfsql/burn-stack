@@ -2,7 +2,7 @@
 
 burn-stack holds the block-agnostic containers of [Burn](https://github.com/tracel-ai/burn/)
 models: layers, layer stacks, networks, caches and their training helpers. A
-family connects through `Block`, `BlockConfig` and `CacheTensors`. burn-mamba is
+family connects through `Block`, `CausalBlock`, `BlockConfig` and `CacheTensors`. burn-mamba is
 its active consumer. burn-deltanet is also a consumer, but it is outdated: a
 change does not need to update it.
 
@@ -141,7 +141,7 @@ holds. The tests of a module are in a sibling `tests.rs`.
 src/
 ├─ reference.rs        RefBlock, the test block (ADR-0005). Its tests/: the container tests, one file for each mechanism
 ├─ block_contract.rs   the block contracts: a public test function for each (feature `test-helpers`)
-├─ modules/            the containers + shared NN modules. mod.rs: Block, BlockConfig
+├─ modules/            the containers + shared NN modules. mod.rs: Block, CausalBlock, BlockConfig
 │  ├─ layers.rs        Layers<M>: the layer stack (gradient horizon, its backend hop, packed rows)
 │  ├─ residuals.rs     Residuals: the residual join of each scheme, its straight-through carry
 │  ├─ shape.rs         NetworkShape, …: the block-free half of a config (ADR-0007)

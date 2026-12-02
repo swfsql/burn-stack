@@ -49,9 +49,15 @@ _Avoid_: variant, version, generation, mixer
 A crate that gives one or more families to burn-stack. burn-mamba is one.
 _Avoid_: sibling, consumer (for a crate that gives families)
 
+**Causal block**:
+A block whose output at a position reads only that position and the positions
+before it. It has a step.
+_Avoid_: unidirectional block, autoregressive block
+
 **Block contract**:
-A property that every block must have, so that each container applies to it
-unchanged. For example, the forward gives the same outputs as the step unrolled.
+A property that a block must have, so that each container applies to it
+unchanged. A causal block has more block contracts than a block. For example,
+the forward of a causal block gives the same outputs as the step unrolled.
 _Avoid_: what a family owes, trait contract
 
 **Layer**:

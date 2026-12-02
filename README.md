@@ -27,11 +27,16 @@ It also has the parts that those need:
 
 ## Plugging a block in
 
-Implement two block traits and one cache trait. `CacheTensors` is the cache
+Implement three block traits and one cache trait. `CacheTensors` is the cache
 traversal: the one list of the tensors of a cache. The backend hop of a cache
 follows from it. The caches of a layer stack are a `Vec<MyCache>`, one cache
 for each virtual layer. A block always gets a cache: a container starts each
 cache from `zero_cache`.
+
+The forward of each container needs only `Block`. `CausalBlock` adds the
+step of a causal block: its output at a position reads only that position and
+the positions before it. The step, the prime, the packed rows and the H-Net
+need it. A family implements both.
 
 ```rust
 impl Block for MyBlock {
@@ -41,10 +46,14 @@ impl Block for MyBlock {
     fn block_forward(&self, x: Tensor<3>, cache: MyCache, options: (),
         pad: Option<Tensor<2, Bool>>)  // `true` at right padding
         -> (Tensor<3>, MyCache) { … }  // parallel: training + prefill
-    fn block_step(&self, x: Tensor<2>, cache: MyCache)
-        -> (Tensor<2>, MyCache) { … }  // recurrent: decode
     fn zero_cache(&self, batch: usize, device: &Device) -> MyCache { … }
     fn untied_params(&self) -> Vec<UntiedParam> { … } // empty ⇒ all tied
+}
+
+impl CausalBlock for MyBlock {
+    fn block_step(&self, x: Tensor<2>, cache: MyCache)
+        -> (Tensor<2>, MyCache) { … }  // recurrent: decode
+    // Optional: `block_forward_packed` and `reset_align` (packed rows).
 }
 
 impl BlockConfig for MyBlockConfig {
@@ -65,9 +74,9 @@ a dependency on a real family.
 
 ## The contract
 
-- `forward()` from any cache equals `step()` unrolled from that same cache: on
-  the outputs, on the final cache, and on the gradients. The containers rely
-  on it, and your block must supply it.
+- On a causal block, `forward()` from any cache equals `step()` unrolled from
+  that same cache: on the outputs, on the final cache, and on the gradients.
+  The containers rely on it, and your causal block must supply it.
 - `pad` marks **right** padding per row. A padded position is absent: the
   outputs of the real tokens and the returned cache of each row are those of
   that row run alone.
@@ -75,8 +84,10 @@ a dependency on a real family.
   wait for the next token.
 
 The `block_contract` module (feature `test-helpers`) has one test function for
-each block contract. Call each one on each block setting that your crate
-ships. Then your tests need not test the containers.
+each block contract. A contract on `Block` applies to every block, and a
+contract on `CausalBlock` applies to a causal block. Call each contract on
+each block setting that your crate ships and that the contract applies to.
+Then your tests need not test the containers.
 
 ## Backends
 

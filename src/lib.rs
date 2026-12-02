@@ -12,13 +12,20 @@
 //! - the Muon plan over fused projections.
 //!
 //! The crate knows nothing about any particular family. A family joins it with
-//! two traits:
+//! three traits:
 //!
 //! - [`Block`](modules::Block): `block_forward` (parallel, for training and
-//!   prefill), `block_step` (recurrent, for decoding), and `zero_cache`, plus
-//!   the associated `Cache` / `Options` types.
+//!   prefill), `zero_cache` and `untied_params`, plus the associated
+//!   `Cache` / `Options` types. The forward of each container needs only
+//!   this trait.
+//! - [`CausalBlock`](modules::CausalBlock): `block_step` (recurrent, for
+//!   decoding) and the packed rows. The output at a position reads only that
+//!   position and the positions before it. The step, the prime, the packed
+//!   rows and the H-Net need this trait.
 //! - [`BlockConfig`](modules::BlockConfig): `d_model`, `init_block`, and the
 //!   Muon-eligible projections of the block.
+//!
+//! A family implements all three.
 //!
 //! Its cache implements [`CacheTensors`](modules::CacheTensors), the cache
 //! traversal: the one list of the tensors of a cache. The backend hop of
@@ -42,16 +49,17 @@
 //! Every layer and network (except the forward-only bidirectional stack) has
 //! three calls:
 //!
-//! - `forward()`: parallel, for training and prefill,
-//! - `step()`: recurrent, token-by-token decode, O(state)/token,
+//! - `forward()`: parallel, for training and prefill. It needs a `Block`.
+//! - `step()`: recurrent, token-by-token decode, O(state)/token. It needs a
+//!   `CausalBlock`.
 //! - `prime()`: `step()` without a user token. It emits the class markers
-//!   that wait for the next token.
+//!   that wait for the next token. It needs a `CausalBlock`.
 //!
-//! `forward()` from any cache equals `step()` unrolled from that same cache,
-//! on the outputs, on the final cache and on the gradients. The containers
-//! assume it. A block family must keep its half of that contract.
-//! `block_contract::forward_equals_step_unrolled` (feature `test-helpers`)
-//! compares the outputs and the final cache of a block.
+//! On a causal block, `forward()` from any cache equals `step()` unrolled
+//! from that same cache, on the outputs, on the final cache and on the
+//! gradients. The containers assume it. A block family must keep its half of
+//! that contract. `block_contract::forward_equals_step_unrolled` (feature
+//! `test-helpers`) compares the outputs and the final cache of a block.
 //!
 //! ## Where the pieces live
 //!
@@ -81,10 +89,10 @@ pub mod reference;
 pub mod utils;
 
 /// Convenience re-exports: `use burn_stack::prelude::*;` brings the composition
-/// types and the two block traits into scope.
+/// types and the three block traits into scope.
 pub mod prelude {
     pub use crate::modules::{
-        BidiLayerPair, BidiLayers, Block, BlockConfig, CacheTensors, GatedMlp,
+        BidiLayerPair, BidiLayers, Block, BlockConfig, CacheTensors, CausalBlock, GatedMlp,
         GatedMlpConfig,
         LatentNetwork, Layer, LayerUntied, Layers, LayersBuilder, MultiGateResidualConfig, OutputMerge,
         OutputMergeConfig, Residuals, ResidualsConfig, RmsNorm, RmsNormConfig, VocabNetwork,

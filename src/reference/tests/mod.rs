@@ -26,7 +26,9 @@
 //!   in the gradients, the origins and their gradients, and the checks of
 //!   their layout,
 //! - `muon.rs`: the Muon allowlist, the plans of the containers, the module
-//!   optimizer, the report, and the update of an untied projection.
+//!   optimizer, the report, and the update of an untied projection,
+//! - `forward_only.rs`: a block with no step in the forward path of a stack
+//!   with a cut and of a latent network, and in the contracts on `Block`.
 //!
 //! The helpers below and the imports of this file serve every file.
 
@@ -45,6 +47,7 @@ use crate::utils::test_helpers::test_device;
 mod bidi;
 mod cache;
 mod class;
+mod forward_only;
 mod grad_horizon;
 mod layers;
 #[cfg(feature = "optim")]

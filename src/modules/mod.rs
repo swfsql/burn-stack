@@ -6,7 +6,9 @@
 //! tensor helpers).
 //!
 //! The layer, the layer stacks and the networks take the block `M: `[`Block`]
-//! as a type parameter. A family implements this trait to join the crate.
+//! as a type parameter. Their forward needs only this trait. Their step,
+//! their prime and their packed rows need [`CausalBlock`]. A family
+//! implements both traits to join the crate.
 //!
 //! The [`shape`] types are their *serializable* counterparts
 //! ([`NetworkShape`]/[`LatentShape`]/[`VocabShape`]/[`BidiShape`]): the same
@@ -87,12 +89,14 @@ pub use network::{
     LatentNetwork, LatentNetworkBuilder, VocabNetwork, VocabNetworkBuilder,
 };
 
-/// The interface of a block. The generic [`Layer`] and [`Layers`] call it.
+/// The interface of a block: its forward. The forward path of each container
+/// calls it.
 ///
 /// Implement it once for each family (a selective SSM, a form of attention, a
-/// gated convolution, …). Then every container in this crate applies
+/// gated convolution, …). Then the forward of each container applies
 /// unchanged: layers, layer stacks, bidirectional pairs, latent/vocab
-/// networks, class markers, the Muon plan.
+/// networks, class markers, the gradient horizon, the Muon plan. The step,
+/// the prime, the packed rows and the H-Net also need [`CausalBlock`].
 ///
 /// `ModuleDisplay` is a supertrait, so that the generic containers are
 /// themselves `Module`s (the derive of Burn requires it of every module-typed
@@ -119,9 +123,8 @@ pub trait Block: Module + burn::module::ModuleDisplay {
     /// **right** padding: in every row, it follows all of the real tokens. A
     /// padded position is absent. The outputs of the real tokens and the
     /// returned cache are exactly those of the real tokens of the row run
-    /// alone. That run equals `step` unrolled over them. The output of a
-    /// padded position is unspecified. The containers keep the mask
-    /// right-padded, whatever class markers they splice (see
+    /// alone. The output of a padded position is unspecified. The containers
+    /// keep the mask right-padded, whatever class markers they splice (see
     /// [`crate::utils::padding`]).
     fn block_forward(
         &self,
@@ -131,7 +134,42 @@ pub trait Block: Module + burn::module::ModuleDisplay {
         pad: Option<Tensor<2, Bool>>,
     ) -> (Tensor<3>, Self::Cache);
 
-    /// [`Self::block_forward`] over **packed** rows: each row holds several
+    /// The zero cache of one layer, for `batch` rows on `device`. The same
+    /// cache serves `block_forward`, and `block_step` of a [`CausalBlock`]. A
+    /// container starts each slot from it, because a block always gets a
+    /// cache. A container calls it once for each slot, so each slot has its
+    /// own buffers (a captured step writes each slot in place).
+    fn zero_cache(&self, batch: usize, device: &Device) -> Self::Cache;
+
+    /// The parameters of this block that its layer holds **once per
+    /// application** of its real layer (not once), each with the axis of its
+    /// copies. Empty when its config unties nothing. The [`BlockConfig`]
+    /// decides which they are, and the layer
+    /// [tiles](crate::utils::untied::tile) them when it is built for several
+    /// applications. The containers run the block only through
+    /// [`Layer::application`]. It narrows each one to the copy of the running
+    /// application, and the containers also size the zero cache from that
+    /// view. See [`crate::utils::untied`].
+    fn untied_params(&self) -> Vec<crate::utils::UntiedParam>;
+}
+
+/// A causal block: a [`Block`] whose output at a position reads only that
+/// position and the positions before it. So a causal block has these
+/// properties:
+///
+/// - the forward of a row equals [`Self::block_step`] unrolled over its real
+///   tokens, from the same cache,
+/// - a forward splits into windows through the cache,
+/// - a row can hold packed segments ([`Self::block_forward_packed`]).
+///
+/// The step, the prime and the packed rows of each container need it. The
+/// H-Net needs it for each call: its router reads the previous token, and
+/// it decodes with the step. A family implements both traits.
+pub trait CausalBlock: Block {
+    /// The step: the recurrent call over one token of each row, for decode.
+    fn block_step(&self, x: Tensor<2>, cache: Self::Cache) -> (Tensor<2>, Self::Cache);
+
+    /// [`Block::block_forward`] over **packed** rows: each row holds several
     /// segments, one after another (see [`crate::utils::packing`]).
     ///
     /// `reset` (`[batch, sequence]`) is `true` at the first token of each
@@ -171,27 +209,6 @@ pub trait Block: Module + burn::module::ModuleDisplay {
         let _ = options;
         None
     }
-
-    /// The step: the recurrent call over one token of each row, for decode.
-    fn block_step(&self, x: Tensor<2>, cache: Self::Cache) -> (Tensor<2>, Self::Cache);
-
-    /// The zero cache of one layer, for `batch` rows on `device`. The same
-    /// cache serves `forward` and `step`. A container starts each slot from
-    /// it, because a block always gets a cache. A container calls it once for
-    /// each slot, so each slot has its own buffers (a captured step writes
-    /// each slot in place).
-    fn zero_cache(&self, batch: usize, device: &Device) -> Self::Cache;
-
-    /// The parameters of this block that its layer holds **once per
-    /// application** of its real layer (not once), each with the axis of its
-    /// copies. Empty when its config unties nothing. The [`BlockConfig`]
-    /// decides which they are, and the layer
-    /// [tiles](crate::utils::untied::tile) them when it is built for several
-    /// applications. The containers run the block only through
-    /// [`Layer::application`]. It narrows each one to the copy of the running
-    /// application, and the containers also size the zero cache from that
-    /// view. See [`crate::utils::untied`].
-    fn untied_params(&self) -> Vec<crate::utils::UntiedParam>;
 }
 
 /// A block *config* that knows its `d_model` and how to build its [`Block`].

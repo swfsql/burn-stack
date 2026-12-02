@@ -1,5 +1,19 @@
-//! The block contracts: the properties that every block must have, so that
-//! each container applies to it unchanged.
+//! The block contracts: the properties that a block must have, so that each
+//! container applies to it unchanged.
+//!
+//! ## Two groups
+//!
+//! - A contract on [`Block`] applies to every block. It runs only the
+//!   forward.
+//! - A contract on [`CausalBlock`] applies to a causal block. It runs the
+//!   step, a window split through the cache, or packed rows.
+//!
+//! A family crate calls each contract of a group on each block setting of
+//! that group. Five properties have one contract in each group: the record
+//! round trip, the JSON round trip, the cache traversal, the untied stack and
+//! the cut. The contract on [`Block`] has the name of the property, and it
+//! checks the forward. The contract on [`CausalBlock`] adds `_in_the_step`
+//! to that name, and it checks the step.
 //!
 //! ## Who proves what
 //!
@@ -20,7 +34,8 @@
 //!   can call each contract in the same way.
 //! - A contract that needs more than [`BlockConfig`] and [`Block`] require
 //!   states it in its bounds. For example, a contract that builds a layer
-//!   stack needs `C: Clone`.
+//!   stack needs `C: Clone`, and a contract on a causal block needs
+//!   `C::Block: CausalBlock`.
 //! - The contract builds the block on [`test_device`], for one application,
 //!   when its docs do not give another device or count. It draws random
 //!   inputs.
@@ -37,13 +52,14 @@
 //! - A contract checks the bare block when it can. It puts the block in a
 //!   container only when the property needs one.
 //! - A contract that does not apply to a block returns early. The block gives
-//!   the reason through the [`Block`] trait, for example a
-//!   [`reset_align`](Block::reset_align) of `None`.
+//!   the reason through its traits, for example a
+//!   [`CausalBlock::reset_align`] of `None`.
 //!
 //! A contract compares two caches, and reads one row of a cache, through the
 //! cache traversal ([`CacheTensors`]). So it sees only the tensors that the
-//! traversal visits. [`cache_traversal_moves_every_field`] checks that the
-//! traversal visits each field.
+//! traversal visits. [`cache_traversal_moves_every_field`] and
+//! [`cache_traversal_moves_every_field_in_the_step`] check that the traversal
+//! visits each field.
 //!
 //! ## Chunks
 //!
@@ -52,7 +68,7 @@
 //! window. So a family crate gives such a block a short chunk, for example 4
 //! tokens, through its config or its options.
 
-use crate::modules::{Block, BlockConfig, CacheTensors, Layers, LayersBuilder, TensorZip};
+use crate::modules::{Block, BlockConfig, CacheTensors, CausalBlock, Layers, LayersBuilder, TensorZip};
 use crate::utils::test_helpers::{dtype_tol, max_rel_diff, panic_text, test_device};
 use crate::utils::{GradHorizon, Packed, Schedule};
 use burn::config::config_to_json;
@@ -82,7 +98,9 @@ pub fn forward_equals_step_unrolled<C: BlockConfig>(
     config: &C,
     options: <C::Block as Block>::Options,
     f32_tol: f32,
-) {
+) where
+    C::Block: CausalBlock,
+{
     run_contract("forward_equals_step_unrolled", || {
         let device = test_device();
         let tol = dtype_tol(f32_tol);
@@ -113,6 +131,7 @@ pub fn forward_splits_into_windows_through_the_cache<C: BlockConfig>(
     options: <C::Block as Block>::Options,
     f32_tol: f32,
 ) where
+    C::Block: CausalBlock,
     <C::Block as Block>::Options: Clone,
 {
     run_contract("forward_splits_into_windows_through_the_cache", || {
@@ -208,13 +227,14 @@ pub fn padded_rows_equal_each_row_alone<C: BlockConfig>(
 /// the reset alignment that is at least 3. Row 0 holds three segments. Row 1
 /// continues from the incoming cache for 2 units, then holds one segment.
 ///
-/// It returns early when [`Block::reset_align`] gives `None`: the block takes
-/// no packed rows. See [`Block::block_forward_packed`].
+/// It returns early when [`CausalBlock::reset_align`] gives `None`: the block
+/// takes no packed rows. See [`CausalBlock::block_forward_packed`].
 pub fn packed_segments_equal_each_segment_alone<C: BlockConfig>(
     config: &C,
     options: <C::Block as Block>::Options,
     f32_tol: f32,
 ) where
+    C::Block: CausalBlock,
     <C::Block as Block>::Options: Clone,
 {
     run_contract("packed_segments_equal_each_segment_alone", || {
@@ -267,14 +287,16 @@ pub fn packed_segments_equal_each_segment_alone<C: BlockConfig>(
 }
 
 /// A record round trip keeps the block. A new block loads the record of a
-/// block, and then gives the outputs of that block in the forward and in the
-/// step. The record goes through bytes.
+/// block, and then gives the outputs of that block in the forward. The record
+/// goes through bytes.
 ///
 /// Before the record, noise moves each float parameter away from its initial
 /// value. So a float parameter that the record does not keep changes the
 /// outputs, also when the block gives it the same initial value each time.
 ///
 /// The containers save and load a model through the records of its blocks.
+/// [`record_round_trip_keeps_the_block_in_the_step`] checks the step of a
+/// causal block.
 pub fn record_round_trip_keeps_the_block<C: BlockConfig>(
     config: &C,
     options: <C::Block as Block>::Options,
@@ -288,26 +310,58 @@ pub fn record_round_trip_keeps_the_block<C: BlockConfig>(
         let block = config.init_block(&device).map(&mut Jitter);
         let x_bsd = randn(BATCH, SEQUENCE, config.d_model(), &device);
         let zero_of = |block: &C::Block| block.zero_cache(BATCH, &device);
-        let (want_fwd, _) = block.block_forward(x_bsd.clone(), zero_of(&block), options.clone(), None);
-        let (want_step, _) = step_unrolled(&block, x_bsd.clone(), zero_of(&block));
-
-        let bytes = block
-            .into_record()
-            .into_bytes()
-            .unwrap_or_else(|e| panic!("the record does not go to bytes: {e}"));
-        let record = ModuleRecord::from_bytes(bytes).unwrap_or_else(|e| panic!("the bytes do not give a record: {e}"));
-        let loaded = config
-            .init_block(&device)
-            .try_load_record(record)
-            .unwrap_or_else(|e| panic!("the record does not load into a new block: {e}"));
-        let (got_fwd, _) = loaded.block_forward(x_bsd.clone(), zero_of(&loaded), options, None);
-        let (got_step, _) = step_unrolled(&loaded, x_bsd, zero_of(&loaded));
+        let (want, _) = block.block_forward(x_bsd.clone(), zero_of(&block), options.clone(), None);
+        let loaded = through_the_record(config, block, &device);
+        let (got, _) = loaded.block_forward(x_bsd, zero_of(&loaded), options, None);
 
         let what = "the outputs of the forward of the block and of its record in a new block";
-        check(what, max_rel_diff(got_fwd, want_fwd), tol);
-        let what = "the outputs of the step of the block and of its record in a new block";
-        check(what, max_rel_diff(got_step, want_step), tol);
+        check(what, max_rel_diff(got, want), tol);
     });
+}
+
+/// A record round trip keeps the step of a causal block. A new block loads
+/// the record of a block, and then gives the outputs of that block in the
+/// step unrolled. The record goes through bytes. Noise first moves each float
+/// parameter away from its initial value, as in
+/// [`record_round_trip_keeps_the_block`]. The options are not used.
+///
+/// The containers decode with a model that they loaded from the records of
+/// its blocks.
+pub fn record_round_trip_keeps_the_block_in_the_step<C: BlockConfig>(
+    config: &C,
+    options: <C::Block as Block>::Options,
+    f32_tol: f32,
+) where
+    C::Block: CausalBlock,
+{
+    let _ = options;
+    run_contract("record_round_trip_keeps_the_block_in_the_step", || {
+        let device = test_device();
+        let tol = dtype_tol(f32_tol);
+        let block = config.init_block(&device).map(&mut Jitter);
+        let x_bsd = randn(BATCH, SEQUENCE, config.d_model(), &device);
+        let zero_of = |block: &C::Block| block.zero_cache(BATCH, &device);
+        let (want, _) = step_unrolled(&block, x_bsd.clone(), zero_of(&block));
+        let loaded = through_the_record(config, block, &device);
+        let (got, _) = step_unrolled(&loaded, x_bsd, zero_of(&loaded));
+
+        let what = "the outputs of the step of the block and of its record in a new block";
+        check(what, max_rel_diff(got, want), tol);
+    });
+}
+
+/// A new block of `config` that loads the record of `block`. The record goes
+/// through bytes.
+fn through_the_record<C: BlockConfig>(config: &C, block: C::Block, device: &Device) -> C::Block {
+    let bytes = block
+        .into_record()
+        .into_bytes()
+        .unwrap_or_else(|e| panic!("the record does not go to bytes: {e}"));
+    let record = ModuleRecord::from_bytes(bytes).unwrap_or_else(|e| panic!("the bytes do not give a record: {e}"));
+    config
+        .init_block(device)
+        .try_load_record(record)
+        .unwrap_or_else(|e| panic!("the record does not load into a new block: {e}"))
 }
 
 /// A JSON round trip keeps the config. The config writes its JSON, and the
@@ -315,7 +369,7 @@ pub fn record_round_trip_keeps_the_block<C: BlockConfig>(
 ///
 /// - the parsed config writes the same JSON,
 /// - a block of the parsed config loads the record of a block of the config,
-/// - the two blocks give the same outputs in the forward and in the step.
+/// - the two blocks give the same outputs in the forward.
 ///
 /// So the check finds a field that the JSON loses or changes, also when the
 /// parsed config writes the same JSON. Noise first moves each float parameter
@@ -323,6 +377,8 @@ pub fn record_round_trip_keeps_the_block<C: BlockConfig>(
 ///
 /// A family crate saves a model as the JSON of its config and the record of
 /// its parameters. It loads the model in the same way.
+/// [`json_round_trip_keeps_the_config_in_the_step`] checks the step of a
+/// causal block.
 pub fn json_round_trip_keeps_the_config<C: BlockConfig>(
     config: &C,
     options: <C::Block as Block>::Options,
@@ -333,8 +389,7 @@ pub fn json_round_trip_keeps_the_config<C: BlockConfig>(
     run_contract("json_round_trip_keeps_the_config", || {
         let device = test_device();
         let tol = dtype_tol(f32_tol);
-        let json = config_to_json(config);
-        let parsed = C::load_binary(json.as_bytes()).unwrap_or_else(|e| panic!("the JSON of the config does not parse: {e}"));
+        let (json, parsed) = through_the_json(config);
         let json_again = config_to_json(&parsed);
         assert!(
             json_again == json,
@@ -345,34 +400,78 @@ pub fn json_round_trip_keeps_the_config<C: BlockConfig>(
         let block = config.init_block(&device).map(&mut Jitter);
         let x_bsd = randn(BATCH, SEQUENCE, config.d_model(), &device);
         let zero_of = |block: &C::Block| block.zero_cache(BATCH, &device);
-        let (want_fwd, _) = block.block_forward(x_bsd.clone(), zero_of(&block), options.clone(), None);
-        let (want_step, _) = step_unrolled(&block, x_bsd.clone(), zero_of(&block));
-        let loaded = parsed
-            .init_block(&device)
-            .try_load_record(block.into_record())
-            .unwrap_or_else(|e| panic!("the record of a block of the config does not load into a block of the parsed config: {e}"));
-        let (got_fwd, _) = loaded.block_forward(x_bsd.clone(), zero_of(&loaded), options, None);
-        let (got_step, _) = step_unrolled(&loaded, x_bsd, zero_of(&loaded));
+        let (want, _) = block.block_forward(x_bsd.clone(), zero_of(&block), options.clone(), None);
+        let loaded = parsed_block(&parsed, block, &device);
+        let (got, _) = loaded.block_forward(x_bsd, zero_of(&loaded), options, None);
 
         let what = "the outputs of the forward of the block of the config and of the block of the parsed config";
-        check(what, max_rel_diff(got_fwd, want_fwd), tol);
-        let what = "the outputs of the step of the block of the config and of the block of the parsed config";
-        check(what, max_rel_diff(got_step, want_step), tol);
+        check(what, max_rel_diff(got, want), tol);
     });
+}
+
+/// A JSON round trip keeps the step of a causal block. The config writes its
+/// JSON, and the JSON gives a parsed config. A block of the parsed config
+/// loads the record of a block of the config. The two blocks give the same
+/// outputs in the step unrolled. Noise first moves each float parameter away
+/// from its initial value, as in [`record_round_trip_keeps_the_block`]. The
+/// options are not used.
+///
+/// So the check finds a field that the JSON loses or changes and that only
+/// the step reads. [`json_round_trip_keeps_the_config`] checks that the
+/// parsed config writes the same JSON.
+pub fn json_round_trip_keeps_the_config_in_the_step<C: BlockConfig>(
+    config: &C,
+    options: <C::Block as Block>::Options,
+    f32_tol: f32,
+) where
+    C::Block: CausalBlock,
+{
+    let _ = options;
+    run_contract("json_round_trip_keeps_the_config_in_the_step", || {
+        let device = test_device();
+        let tol = dtype_tol(f32_tol);
+        let (_, parsed) = through_the_json(config);
+
+        let block = config.init_block(&device).map(&mut Jitter);
+        let x_bsd = randn(BATCH, SEQUENCE, config.d_model(), &device);
+        let zero_of = |block: &C::Block| block.zero_cache(BATCH, &device);
+        let (want, _) = step_unrolled(&block, x_bsd.clone(), zero_of(&block));
+        let loaded = parsed_block(&parsed, block, &device);
+        let (got, _) = step_unrolled(&loaded, x_bsd, zero_of(&loaded));
+
+        let what = "the outputs of the step of the block of the config and of the block of the parsed config";
+        check(what, max_rel_diff(got, want), tol);
+    });
+}
+
+/// The JSON of `config`, and the config that this JSON gives.
+fn through_the_json<C: BlockConfig>(config: &C) -> (String, C) {
+    let json = config_to_json(config);
+    let parsed = C::load_binary(json.as_bytes()).unwrap_or_else(|e| panic!("the JSON of the config does not parse: {e}"));
+    (json, parsed)
+}
+
+/// A new block of the parsed config that loads the record of `block`, a block
+/// of the config.
+fn parsed_block<C: BlockConfig>(parsed: &C, block: C::Block, device: &Device) -> C::Block {
+    parsed
+        .init_block(device)
+        .try_load_record(block.into_record())
+        .unwrap_or_else(|e| panic!("the record of a block of the config does not load into a block of the parsed config: {e}"))
 }
 
 /// The cache traversal moves every field of the cache.
 /// [`assign_in_place`](CacheTensors::assign_in_place) writes the values of a
 /// second cache into a first cache, which then acts as the second cache. The
-/// forward and the step unrolled from each give the same outputs and final
-/// caches. Also, each row of the second cache, alone, gives the outputs of
-/// that row.
+/// forward from each gives the same outputs and final caches. Also, each row
+/// of the second cache, alone, gives the outputs of that row.
 ///
 /// The check reads the outputs, not the tensors that the traversal visits. So
 /// a field that the traversal skips keeps its old value, and the outputs
-/// show it. The two caches come from one step and from two steps. A field
-/// that the second step does not change stays unseen. Noise first moves each
-/// float parameter away from its initial value.
+/// show it. The first cache comes from a forward over one token. The second
+/// cache comes from a forward over one more token, from the first cache. A
+/// field that the second forward does not change stays unseen. Noise first
+/// moves each float parameter away from its initial value.
 ///
 /// The containers move a cache through the traversal in these operations:
 ///
@@ -380,6 +479,9 @@ pub fn json_round_trip_keeps_the_config<C: BlockConfig>(
 /// - the detach,
 /// - the cache write-back of a captured step,
 /// - the row select of the H-Net step.
+///
+/// [`cache_traversal_moves_every_field_in_the_step`] checks the step of a
+/// causal block.
 pub fn cache_traversal_moves_every_field<C: BlockConfig>(
     config: &C,
     options: <C::Block as Block>::Options,
@@ -393,24 +495,18 @@ pub fn cache_traversal_moves_every_field<C: BlockConfig>(
         let d_model = config.d_model();
         let block = config.init_block(&device).map(&mut Jitter);
         let zero = block.zero_cache(BATCH, &device);
-        let (_, first) = step_unrolled(&block, randn(BATCH, 1, d_model, &device), zero);
-        let (_, second) = step_unrolled(&block, randn(BATCH, 1, d_model, &device), first.clone());
+        let one_token = || randn(BATCH, 1, d_model, &device);
+        let (_, first) = block.block_forward(one_token(), zero, options.clone(), None);
+        let (_, second) = block.block_forward(one_token(), first.clone(), options.clone(), None);
         let moved = first.into_owned_buffers().assign_in_place(second.clone());
         let x_bsd = randn(BATCH, SEQUENCE, d_model, &device);
 
         let (y_fwd, cache_fwd) = block.block_forward(x_bsd.clone(), second.clone(), options.clone(), None);
-        let (y_got, cache_got) = block.block_forward(x_bsd.clone(), moved.clone(), options.clone(), None);
+        let (y_got, cache_got) = block.block_forward(x_bsd.clone(), moved, options.clone(), None);
         let what = "the outputs of the forward from the moved cache and from its source";
         check(what, max_rel_diff(y_got, y_fwd.clone()), tol);
         let what = "the final caches of the forward from the moved cache and from its source";
         check(what, cache_diff(cache_got, cache_fwd), tol);
-
-        let (y_want, cache_want) = step_unrolled(&block, x_bsd.clone(), second.clone());
-        let (y_got, cache_got) = step_unrolled(&block, x_bsd.clone(), moved);
-        let what = "the outputs of the step from the moved cache and from its source";
-        check(what, max_rel_diff(y_got, y_want), tol);
-        let what = "the final caches of the step from the moved cache and from its source";
-        check(what, cache_diff(cache_got, cache_want), tol);
 
         for b in 0..BATCH {
             let row_bsd = x_bsd.clone().narrow(0, b, 1);
@@ -421,17 +517,57 @@ pub fn cache_traversal_moves_every_field<C: BlockConfig>(
     });
 }
 
+/// The cache traversal moves every field of the cache that the step reads.
+/// [`assign_in_place`](CacheTensors::assign_in_place) writes the values of a
+/// second cache into a first cache, which then acts as the second cache. The
+/// step unrolled from each gives the same outputs and final caches.
+///
+/// The two caches come from one step and from two steps. A field that the
+/// second step does not change stays unseen. Noise first moves each float
+/// parameter away from its initial value. The options are not used.
+///
+/// [`cache_traversal_moves_every_field`] gives the operations that move a
+/// cache through the traversal. A captured step and the H-Net step move the
+/// caches between two steps.
+pub fn cache_traversal_moves_every_field_in_the_step<C: BlockConfig>(
+    config: &C,
+    options: <C::Block as Block>::Options,
+    f32_tol: f32,
+) where
+    C::Block: CausalBlock,
+{
+    let _ = options;
+    run_contract("cache_traversal_moves_every_field_in_the_step", || {
+        let device = test_device();
+        let tol = dtype_tol(f32_tol);
+        let d_model = config.d_model();
+        let block = config.init_block(&device).map(&mut Jitter);
+        let zero = block.zero_cache(BATCH, &device);
+        let one_token = || randn(BATCH, 1, d_model, &device);
+        let (_, first) = step_unrolled(&block, one_token(), zero);
+        let (_, second) = step_unrolled(&block, one_token(), first.clone());
+        let moved = first.into_owned_buffers().assign_in_place(second.clone());
+        let x_bsd = randn(BATCH, SEQUENCE, d_model, &device);
+
+        let (y_want, cache_want) = step_unrolled(&block, x_bsd.clone(), second);
+        let (y_got, cache_got) = step_unrolled(&block, x_bsd, moved);
+        let what = "the outputs of the step from the moved cache and from its source";
+        check(what, max_rel_diff(y_got, y_want), tol);
+        let what = "the final caches of the step from the moved cache and from its source";
+        check(what, cache_diff(cache_got, cache_want), tol);
+    });
+}
+
 /// An untied block in a stack equals the stack of its application views.
 /// The stack has 2 real layers under 5 virtual layers (`Cyclic`: 3
-/// applications and 2). Virtual layer `i` runs application `index[i]` of its
-/// real layer ([`Layer::application`](crate::modules::Layer::application)),
-/// in the forward and in the step. Noise first moves each copy of each
-/// parameter away from the others. So a read of the wrong copy changes the
-/// outputs. The check has these parts:
+/// applications and 2). In the forward, virtual layer `i` runs application
+/// `index[i]` of its real layer
+/// ([`Layer::application`](crate::modules::Layer::application)). Noise first
+/// moves each copy of each parameter away from the others. So a read of the
+/// wrong copy changes the outputs. The check has these parts:
 ///
 /// - The forward of the untied stack equals the forward of the stack of its
 ///   application views.
-/// - The step unrolled of the untied stack equals its forward.
 /// - The untied stack differs from its tied view, which runs application 0
 ///   at each virtual layer. So the copies change the outputs.
 ///
@@ -439,6 +575,8 @@ pub fn cache_traversal_moves_every_field<C: BlockConfig>(
 /// [`Block::untied_params`] of the block of the config is empty.
 ///
 /// The containers rely on this to give each application its own copy.
+/// [`untied_stack_equals_the_stack_of_its_application_views_in_the_step`]
+/// checks the step of a causal block.
 pub fn untied_stack_equals_the_stack_of_its_application_views<C: BlockConfig + Clone>(
     config: &C,
     options: <C::Block as Block>::Options,
@@ -449,17 +587,10 @@ pub fn untied_stack_equals_the_stack_of_its_application_views<C: BlockConfig + C
     run_contract("untied_stack_equals_the_stack_of_its_application_views", || {
         let device = test_device();
         let tol = dtype_tol(f32_tol);
-        if config.init_block(&device).untied_params().is_empty() {
+        let Some(layers) = untied_stack(config, &device) else {
             return;
-        }
-
+        };
         let schedule = Schedule::Cyclic;
-        let layers = LayersBuilder {
-            n_virtual_layers: Some((UNTIED_VIRTUAL_LAYERS, schedule.clone())),
-            ..LayersBuilder::new(UNTIED_REAL_LAYERS, config.clone())
-        }
-        .init(&device)
-        .map(&mut Jitter);
         let applications = schedule.applications(UNTIED_VIRTUAL_LAYERS, UNTIED_REAL_LAYERS);
         let views = Layers {
             n_real_layers: UNTIED_VIRTUAL_LAYERS,
@@ -482,9 +613,6 @@ pub fn untied_stack_equals_the_stack_of_its_application_views<C: BlockConfig + C
         let (y_views, _) = views.forward(x_bsd.clone(), None, options.clone(), None, None);
         let what = "the outputs of the untied stack and of the stack of its application views";
         check(what, max_rel_diff(y_untied.clone(), y_views), tol);
-        let (y_step, _) = layers_step_unrolled(&layers, x_bsd.clone());
-        let what = "the outputs of the forward and of the step unrolled of the untied stack";
-        check(what, max_rel_diff(y_step, y_untied.clone()), tol);
         let (y_tied, _) = tied.forward(x_bsd, None, options, None, None);
         let diff = max_rel_diff(y_untied, y_tied);
         assert!(
@@ -495,12 +623,59 @@ pub fn untied_stack_equals_the_stack_of_its_application_views<C: BlockConfig + C
     });
 }
 
+/// The step unrolled of an untied stack equals its forward. The stack is that
+/// of [`untied_stack_equals_the_stack_of_its_application_views`], with the
+/// same noise. So in the step too, virtual layer `i` runs application
+/// `index[i]` of its real layer.
+///
+/// It returns early when the block unties no parameter: the
+/// [`Block::untied_params`] of the block of the config is empty.
+///
+/// The containers rely on this to decode with the copy of each application.
+pub fn untied_stack_equals_the_stack_of_its_application_views_in_the_step<C: BlockConfig + Clone>(
+    config: &C,
+    options: <C::Block as Block>::Options,
+    f32_tol: f32,
+) where
+    C::Block: CausalBlock,
+    <C::Block as Block>::Options: Clone,
+{
+    run_contract("untied_stack_equals_the_stack_of_its_application_views_in_the_step", || {
+        let device = test_device();
+        let tol = dtype_tol(f32_tol);
+        let Some(layers) = untied_stack(config, &device) else {
+            return;
+        };
+        let x_bsd = randn(BATCH, SEQUENCE, config.d_model(), &device);
+
+        let (y_untied, _) = layers.forward(x_bsd.clone(), None, options, None, None);
+        let (y_step, _) = layers_step_unrolled(&layers, x_bsd);
+        let what = "the outputs of the forward and of the step unrolled of the untied stack";
+        check(what, max_rel_diff(y_step, y_untied), tol);
+    });
+}
+
+/// The stack of the untied contracts, with noise: [`UNTIED_VIRTUAL_LAYERS`]
+/// virtual layers over [`UNTIED_REAL_LAYERS`] real layers, under
+/// `Schedule::Cyclic`. `None` when the block unties no parameter.
+fn untied_stack<C: BlockConfig + Clone>(config: &C, device: &Device) -> Option<Layers<C::Block>> {
+    if config.init_block(device).untied_params().is_empty() {
+        return None;
+    }
+    let layers = LayersBuilder {
+        n_virtual_layers: Some((UNTIED_VIRTUAL_LAYERS, Schedule::Cyclic)),
+        ..LayersBuilder::new(UNTIED_REAL_LAYERS, config.clone())
+    }
+    .init(device)
+    .map(&mut Jitter);
+    Some(layers)
+}
+
 /// A stack with a cut gives the outputs and the final caches of the same
-/// stack with no cut. The stack has 2 real layers. Its gradient horizon is
-/// its last layer, so the cut is before that layer. The stack with no cut has
-/// no gradient horizon, so each layer is a tracked layer. The check runs the
-/// forward and the step unrolled. The stacks are on the autodiff backend of
-/// the test device.
+/// stack with no cut, in the forward. The stack has 2 real layers. Its
+/// gradient horizon is its last layer, so the cut is before that layer. The
+/// stack with no cut has no gradient horizon, so each layer is a tracked
+/// layer. The stacks are on the autodiff backend of the test device.
 ///
 /// Noise first moves each float parameter of the stack with no cut away from
 /// its initial value. The stack with a cut is a copy of that stack, so the
@@ -514,6 +689,8 @@ pub fn untied_stack_equals_the_stack_of_its_application_views<C: BlockConfig + C
 /// field, changes the outputs or the caches.
 ///
 /// The containers rely on this to run an untracked span with no graph.
+/// [`cut_keeps_the_outputs_and_the_caches_in_the_step`] checks the step of a
+/// causal block.
 pub fn cut_keeps_the_outputs_and_the_caches<C: BlockConfig + Clone>(
     config: &C,
     options: <C::Block as Block>::Options,
@@ -524,15 +701,39 @@ pub fn cut_keeps_the_outputs_and_the_caches<C: BlockConfig + Clone>(
     run_contract("cut_keeps_the_outputs_and_the_caches", || {
         let device = test_device().autodiff();
         let tol = dtype_tol(f32_tol);
-        let no_cut = LayersBuilder::new(CUT_REAL_LAYERS, config.clone()).init(&device).map(&mut Jitter);
-        let cut = Layers { grad_horizon: Some(GradHorizon::last(1, CUT_REAL_LAYERS)), ..no_cut.clone() };
+        let (no_cut, cut) = cut_stacks(config, &device);
         let x_bsd = randn(BATCH, SEQUENCE, config.d_model(), &device);
 
         let (y_want, caches_want) = no_cut.forward(x_bsd.clone(), None, options.clone(), None, None);
-        let (y_cut, caches_cut) = cut.forward(x_bsd.clone(), None, options, None, None);
+        let (y_cut, caches_cut) = cut.forward(x_bsd, None, options, None, None);
         check("the outputs of the forward with a cut and with no cut", max_rel_diff(y_cut, y_want), tol);
         let what = "the final caches of the forward with a cut and with no cut";
         check(what, cache_diff(caches_cut, caches_want), tol);
+    });
+}
+
+/// A stack with a cut gives the outputs and the final caches of the same
+/// stack with no cut, in the step unrolled. The stacks are those of
+/// [`cut_keeps_the_outputs_and_the_caches`], on the autodiff backend of the
+/// test device. At each step, the cache of layer 0 goes through the backend
+/// hop. The options are not used.
+///
+/// The containers rely on this to decode under the cut that they train
+/// under.
+pub fn cut_keeps_the_outputs_and_the_caches_in_the_step<C: BlockConfig + Clone>(
+    config: &C,
+    options: <C::Block as Block>::Options,
+    f32_tol: f32,
+) where
+    C::Block: CausalBlock,
+    <C::Block as Block>::Options: Clone,
+{
+    let _ = options;
+    run_contract("cut_keeps_the_outputs_and_the_caches_in_the_step", || {
+        let device = test_device().autodiff();
+        let tol = dtype_tol(f32_tol);
+        let (no_cut, cut) = cut_stacks(config, &device);
+        let x_bsd = randn(BATCH, SEQUENCE, config.d_model(), &device);
 
         let (y_want, caches_want) = layers_step_unrolled(&no_cut, x_bsd.clone());
         let (y_cut, caches_cut) = layers_step_unrolled(&cut, x_bsd);
@@ -540,6 +741,15 @@ pub fn cut_keeps_the_outputs_and_the_caches<C: BlockConfig + Clone>(
         let what = "the final caches of the step with a cut and with no cut";
         check(what, cache_diff(caches_cut, caches_want), tol);
     });
+}
+
+/// The two stacks of the cut contracts on `device`. The first stack has
+/// [`CUT_REAL_LAYERS`] layers, noise and no cut. The second stack is its copy
+/// with a cut before its last layer.
+fn cut_stacks<C: BlockConfig + Clone>(config: &C, device: &Device) -> (Layers<C::Block>, Layers<C::Block>) {
+    let no_cut = LayersBuilder::new(CUT_REAL_LAYERS, config.clone()).init(device).map(&mut Jitter);
+    let cut = Layers { grad_horizon: Some(GradHorizon::last(1, CUT_REAL_LAYERS)), ..no_cut.clone() };
+    (no_cut, cut)
 }
 
 /// The count of real layers of the stack of the cut contract. The stack
@@ -779,7 +989,7 @@ pub(crate) fn cache_row<T: CacheTensors>(cache: T, b: usize) -> T {
 /// [`Layers::step`] unrolled over each token of `x_bsd`, from the zero caches
 /// and with no class cursors: the outputs `[batch, sequence, d_model]` and the
 /// last caches.
-fn layers_step_unrolled<M: Block>(layers: &Layers<M>, x_bsd: Tensor<3>) -> (Tensor<3>, Vec<M::Cache>)
+fn layers_step_unrolled<M: CausalBlock>(layers: &Layers<M>, x_bsd: Tensor<3>) -> (Tensor<3>, Vec<M::Cache>)
 where
     M::Options: Clone,
 {
@@ -789,7 +999,7 @@ where
 
 /// `block_step` unrolled over each token of `x_bsd`, from `cache`: the
 /// outputs `[batch, sequence, d_model]` and the last cache.
-fn step_unrolled<M: Block>(block: &M, x_bsd: Tensor<3>, cache: M::Cache) -> (Tensor<3>, M::Cache) {
+fn step_unrolled<M: CausalBlock>(block: &M, x_bsd: Tensor<3>, cache: M::Cache) -> (Tensor<3>, M::Cache) {
     unrolled(x_bsd, cache, |x_bd, cache| block.block_step(x_bd, cache))
 }
 

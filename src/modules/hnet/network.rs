@@ -3,7 +3,7 @@
 
 use crate::modules::hnet::{HNet, HNetCaches, Routing, StepMode};
 use crate::modules::network::{apply_vocab_heads, embed_pairs};
-use crate::modules::Block;
+use crate::modules::CausalBlock;
 use burn::module::Param;
 use burn::nn::{Embedding, Linear};
 use burn::prelude::*;
@@ -43,7 +43,7 @@ pub struct HNetVocabNetwork<E: Module, M: Module> {
     pub start_emb: Option<Param<Tensor<2>>>,
 }
 
-impl<E: Block, M: Block> HNetVocabNetwork<E, M>
+impl<E: CausalBlock, M: CausalBlock> HNetVocabNetwork<E, M>
 where
     E::Options: Clone,
     M::Options: Clone,

@@ -58,7 +58,12 @@ enum Breach {
     /// The JSON writes this breach as [`Breach::Step`]. So the parsed config
     /// writes the same JSON, but its block breaks the step.
     #[serde(rename(serialize = "Step"))]
-    Json,
+    JsonStep,
+    /// The JSON writes this breach as [`Breach::Record`]. So the parsed config
+    /// writes the same JSON, but its block adds its own constant to each
+    /// output of the forward.
+    #[serde(rename(serialize = "Record"))]
+    JsonForward,
     /// The forward panics. This breaks each contract that runs the forward.
     Panics,
 }
@@ -141,6 +146,23 @@ impl Block for BrokenBlock {
         (y_bsd.add_scalar(offset), self.wrap(cache))
     }
 
+    fn zero_cache(&self, batch: usize, device: &Device) -> BrokenCache {
+        self.wrap(self.inner.zero_cache(batch, device))
+    }
+
+    fn untied_params(&self) -> Vec<crate::utils::UntiedParam> {
+        self.inner.untied_params()
+    }
+}
+
+impl CausalBlock for BrokenBlock {
+    fn block_step(&self, x_bd: Tensor<2>, cache: BrokenCache) -> (Tensor<2>, BrokenCache) {
+        let offset = self.offset_for(x_bd.is_autodiff());
+        let (y_bd, cache) = self.inner.block_step(x_bd, cache.inner);
+        let step_offset = if self.breaks(Breach::Step) { 1.0 } else { 0.0 };
+        (y_bd.add_scalar(offset + step_offset), self.wrap(cache))
+    }
+
     fn block_forward_packed(
         &self,
         x_bsd: Tensor<3>,
@@ -164,21 +186,6 @@ impl Block for BrokenBlock {
 
     fn reset_align(&self, _options: &()) -> Option<usize> {
         self.takes_packed_rows.then(|| self.inner.reset_align(&())).flatten()
-    }
-
-    fn block_step(&self, x_bd: Tensor<2>, cache: BrokenCache) -> (Tensor<2>, BrokenCache) {
-        let offset = self.offset_for(x_bd.is_autodiff());
-        let (y_bd, cache) = self.inner.block_step(x_bd, cache.inner);
-        let step_offset = if self.breaks(Breach::Step) { 1.0 } else { 0.0 };
-        (y_bd.add_scalar(offset + step_offset), self.wrap(cache))
-    }
-
-    fn zero_cache(&self, batch: usize, device: &Device) -> BrokenCache {
-        self.wrap(self.inner.zero_cache(batch, device))
-    }
-
-    fn untied_params(&self) -> Vec<crate::utils::UntiedParam> {
-        self.inner.untied_params()
     }
 }
 
@@ -242,24 +249,31 @@ fn untied_broken(breach: Option<Breach>) -> BrokenBlockConfig {
     BrokenBlockConfig::new(RefBlockConfig::new(D_MODEL).with_untied(vec![RefUntied::Decay])).with_breach(breach)
 }
 
-/// With no breach, the wrapper keeps every contract. So the panic of each
-/// test below comes from its breach.
+/// With no breach, the wrapper keeps every contract of both groups. So the
+/// panic of each test below comes from its breach.
 #[test]
 fn a_broken_block_without_a_breach_keeps_every_contract() {
     for config in [broken(None), untied_broken(None)] {
-        forward_equals_step_unrolled(&config, (), TOL);
-        forward_splits_into_windows_through_the_cache(&config, (), TOL);
+        // The contracts on `Block`.
         padded_rows_equal_each_row_alone(&config, (), TOL);
-        packed_segments_equal_each_segment_alone(&config, (), TOL);
         record_round_trip_keeps_the_block(&config, (), TOL);
+        json_round_trip_keeps_the_config(&config, (), TOL);
         cache_traversal_moves_every_field(&config, (), TOL);
         untied_stack_equals_the_stack_of_its_application_views(&config, (), TOL);
         cut_keeps_the_outputs_and_the_caches(&config, (), TOL);
-        json_round_trip_keeps_the_config(&config, (), TOL);
         #[cfg(feature = "optim")]
         muon_projections_name_existing_rank_2_weights(&config, (), TOL);
         #[cfg(feature = "optim")]
         muon_projections_select_only_weights_of_the_block(&config, (), TOL);
+        // The contracts on `CausalBlock`.
+        forward_equals_step_unrolled(&config, (), TOL);
+        forward_splits_into_windows_through_the_cache(&config, (), TOL);
+        packed_segments_equal_each_segment_alone(&config, (), TOL);
+        record_round_trip_keeps_the_block_in_the_step(&config, (), TOL);
+        json_round_trip_keeps_the_config_in_the_step(&config, (), TOL);
+        cache_traversal_moves_every_field_in_the_step(&config, (), TOL);
+        untied_stack_equals_the_stack_of_its_application_views_in_the_step(&config, (), TOL);
+        cut_keeps_the_outputs_and_the_caches_in_the_step(&config, (), TOL);
     }
 }
 
@@ -382,6 +396,21 @@ fn a_constant_outside_the_record_breaks_record_round_trip_keeps_the_block() {
     record_round_trip_keeps_the_block(&broken(Some(Breach::Record)), (), TOL);
 }
 
+#[test]
+fn ref_block_keeps_record_round_trip_keeps_the_block_in_the_step() {
+    for config in ref_configs() {
+        record_round_trip_keeps_the_block_in_the_step(&config, (), TOL);
+    }
+}
+
+#[test]
+#[should_panic(
+    expected = "block contract `record_round_trip_keeps_the_block_in_the_step`: the outputs of the step of the block and of its record in a new block differ"
+)]
+fn a_constant_outside_the_record_breaks_record_round_trip_keeps_the_block_in_the_step() {
+    record_round_trip_keeps_the_block_in_the_step(&broken(Some(Breach::Record)), (), TOL);
+}
+
 // ---------------------------------------------------------------------------
 // The cache traversal moves every field of the cache
 // ---------------------------------------------------------------------------
@@ -401,6 +430,21 @@ fn a_traversal_that_skips_the_state_breaks_cache_traversal_moves_every_field() {
     cache_traversal_moves_every_field(&broken(Some(Breach::Traversal)), (), TOL);
 }
 
+#[test]
+fn ref_block_keeps_cache_traversal_moves_every_field_in_the_step() {
+    for config in ref_configs() {
+        cache_traversal_moves_every_field_in_the_step(&config, (), TOL);
+    }
+}
+
+#[test]
+#[should_panic(
+    expected = "block contract `cache_traversal_moves_every_field_in_the_step`: the outputs of the step from the moved cache and from its source differ"
+)]
+fn a_traversal_that_skips_the_state_breaks_cache_traversal_moves_every_field_in_the_step() {
+    cache_traversal_moves_every_field_in_the_step(&broken(Some(Breach::Traversal)), (), TOL);
+}
+
 // ---------------------------------------------------------------------------
 // An untied stack equals the stack of its application views
 // ---------------------------------------------------------------------------
@@ -410,6 +454,21 @@ fn ref_block_keeps_untied_stack_equals_the_stack_of_its_application_views() {
     for config in ref_configs() {
         untied_stack_equals_the_stack_of_its_application_views(&config, (), TOL);
     }
+}
+
+#[test]
+fn ref_block_keeps_untied_stack_equals_the_stack_of_its_application_views_in_the_step() {
+    for config in ref_configs() {
+        untied_stack_equals_the_stack_of_its_application_views_in_the_step(&config, (), TOL);
+    }
+}
+
+#[test]
+#[should_panic(
+    expected = "block contract `untied_stack_equals_the_stack_of_its_application_views_in_the_step`: the outputs of the forward and of the step unrolled of the untied stack differ"
+)]
+fn a_step_that_differs_breaks_untied_stack_equals_the_stack_of_its_application_views_in_the_step() {
+    untied_stack_equals_the_stack_of_its_application_views_in_the_step(&untied_broken(Some(Breach::Step)), (), TOL);
 }
 
 // ---------------------------------------------------------------------------
@@ -431,6 +490,21 @@ fn a_block_that_differs_on_the_inner_backend_breaks_cut_keeps_the_outputs_and_th
     cut_keeps_the_outputs_and_the_caches(&broken(Some(Breach::InnerBackend)), (), TOL);
 }
 
+#[test]
+fn ref_block_keeps_cut_keeps_the_outputs_and_the_caches_in_the_step() {
+    for config in ref_configs() {
+        cut_keeps_the_outputs_and_the_caches_in_the_step(&config, (), TOL);
+    }
+}
+
+#[test]
+#[should_panic(
+    expected = "block contract `cut_keeps_the_outputs_and_the_caches_in_the_step`: the outputs of the step with a cut and with no cut differ"
+)]
+fn a_block_that_differs_on_the_inner_backend_breaks_cut_keeps_the_outputs_and_the_caches_in_the_step() {
+    cut_keeps_the_outputs_and_the_caches_in_the_step(&broken(Some(Breach::InnerBackend)), (), TOL);
+}
+
 // ---------------------------------------------------------------------------
 // A JSON round trip keeps the config
 // ---------------------------------------------------------------------------
@@ -446,10 +520,27 @@ fn ref_block_keeps_json_round_trip_keeps_the_config() {
 /// show the change.
 #[test]
 #[should_panic(
-    expected = "block contract `json_round_trip_keeps_the_config`: the outputs of the step of the block of the config and of the block of the parsed config differ"
+    expected = "block contract `json_round_trip_keeps_the_config`: the outputs of the forward of the block of the config and of the block of the parsed config differ"
 )]
 fn a_config_that_its_json_changes_breaks_json_round_trip_keeps_the_config() {
-    json_round_trip_keeps_the_config(&broken(Some(Breach::Json)), (), TOL);
+    json_round_trip_keeps_the_config(&broken(Some(Breach::JsonForward)), (), TOL);
+}
+
+#[test]
+fn ref_block_keeps_json_round_trip_keeps_the_config_in_the_step() {
+    for config in ref_configs() {
+        json_round_trip_keeps_the_config_in_the_step(&config, (), TOL);
+    }
+}
+
+/// The config and the parsed config write the same JSON. So only the outputs
+/// show the change.
+#[test]
+#[should_panic(
+    expected = "block contract `json_round_trip_keeps_the_config_in_the_step`: the outputs of the step of the block of the config and of the block of the parsed config differ"
+)]
+fn a_config_that_its_json_changes_breaks_json_round_trip_keeps_the_config_in_the_step() {
+    json_round_trip_keeps_the_config_in_the_step(&broken(Some(Breach::JsonStep)), (), TOL);
 }
 
 // ---------------------------------------------------------------------------

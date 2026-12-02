@@ -208,11 +208,13 @@ impl<M: Block> Layer<M> {
         };
         (self.add_mlp_delta(residual, h1), cache)
     }
+}
 
+impl<M: CausalBlock> Layer<M> {
     /// [`Self::forward`] over packed rows (see [`crate::utils::packing`]). At
     /// each reset of `packed` in row `b`, the block starts again from row `b`
-    /// of `origin` (see [`Block::block_forward_packed`]). Everything else here
-    /// is per position.
+    /// of `origin` (see [`CausalBlock::block_forward_packed`]). Everything
+    /// else here is per position.
     pub fn forward_packed(
         &self,
         x: Tensor<3>,

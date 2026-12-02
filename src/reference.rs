@@ -1,11 +1,12 @@
-//! A minimal reference [`Block`]: the smallest thing that satisfies the trait.
+//! A minimal reference [`CausalBlock`]: the smallest thing that satisfies the
+//! block traits.
 //!
 //! It exists for two reasons:
 //!
 //! - The test suite of this crate composes it. So the tests exercise the
 //!   containers without a dependency on any real family.
-//! - It is a worked example of the three things that a family must supply: a
-//!   cache with its [`CacheTensors`] traversal, [`Block`] and
+//! - It is a worked example of the things that a family must supply: a cache
+//!   with its [`CacheTensors`] traversal, [`Block`], [`CausalBlock`] and
 //!   [`BlockConfig`]. The backend hop of the cache follows from the traversal
 //!   ([`cache_to_inner`](crate::modules::cache_to_inner)). The caches of a
 //!   layer stack are a `Vec<RefCache>`.
@@ -32,7 +33,7 @@
 //! The `test-helpers` feature enables it (the tests of this crate also have
 //! it).
 
-use crate::modules::{Block, BlockConfig, CacheTensors, Silu, TensorZip};
+use crate::modules::{Block, BlockConfig, CacheTensors, CausalBlock, Silu, TensorZip};
 use crate::utils::untied::UntiedParam;
 use burn::config::Config;
 use burn::module::Param;
@@ -136,6 +137,27 @@ impl Block for RefBlock {
         (Tensor::cat(ys, 1), RefCache { state_bd })
     }
 
+    fn zero_cache(&self, batch: usize, device: &Device) -> RefCache {
+        RefCache { state_bd: self.zero_state(batch, device) }
+    }
+
+    fn untied_params(&self) -> Vec<UntiedParam> {
+        self.untied
+            .iter()
+            .map(|part| match part {
+                RefUntied::Decay => UntiedParam::new(&self.decay_raw, 0),
+                RefUntied::GateProj => UntiedParam::new(&self.gate_proj.weight, 1),
+            })
+            .collect()
+    }
+}
+
+impl CausalBlock for RefBlock {
+    fn block_step(&self, x_bd: Tensor<2>, cache: RefCache) -> (Tensor<2>, RefCache) {
+        let (y_bd, state_bd) = self.recurrence(x_bd, cache.state_bd);
+        (y_bd, RefCache { state_bd })
+    }
+
     /// At a reset in row `b`, the state starts again from row `b` of the
     /// state of `origin`. The recurrence runs on every position. So each
     /// segment gives exactly the outputs that it gives alone from its row of
@@ -163,27 +185,8 @@ impl Block for RefBlock {
         (Tensor::cat(ys, 1), RefCache { state_bd })
     }
 
-    fn block_step(&self, x_bd: Tensor<2>, cache: RefCache) -> (Tensor<2>, RefCache) {
-        let (y_bd, state_bd) = self.recurrence(x_bd, cache.state_bd);
-        (y_bd, RefCache { state_bd })
-    }
-
-    fn zero_cache(&self, batch: usize, device: &Device) -> RefCache {
-        RefCache { state_bd: self.zero_state(batch, device) }
-    }
-
     fn reset_align(&self, _options: &()) -> Option<usize> {
         Some(self.reset_align)
-    }
-
-    fn untied_params(&self) -> Vec<UntiedParam> {
-        self.untied
-            .iter()
-            .map(|part| match part {
-                RefUntied::Decay => UntiedParam::new(&self.decay_raw, 0),
-                RefUntied::GateProj => UntiedParam::new(&self.gate_proj.weight, 1),
-            })
-            .collect()
     }
 }
 
@@ -215,7 +218,7 @@ pub struct RefBlockConfig {
     /// reads to the host, which a captured forward cannot do.
     #[config(default = true)]
     pub check_padding: bool,
-    /// The reset alignment that [`Block::reset_align`] gives. The recurrence
+    /// The reset alignment that [`CausalBlock::reset_align`] gives. The recurrence
     /// accepts a reset at each position, so this value changes no output. A
     /// test sets a value above 1 to place its resets as for a real block.
     #[config(default = 1)]
