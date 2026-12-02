@@ -13,6 +13,9 @@ The issues and specs of this repo are markdown files in `.scratch/`.
   `triage-labels.md` gives the role strings.
 - Comments and the conversation history go at the bottom of the file, below a
   `## Comments` heading.
+- An issue file has no line that says that an AI wrote a part of it. This rule
+  holds also when a skill (for example the triage skill) asks for such a line.
+  The commit trailer names the AI.
 
 ## When a skill says "publish to the issue tracker"
 
