@@ -85,26 +85,21 @@ fn muon_plan_matches_only_existing_rank_2_weights() {
 }
 
 /// A `CatLinear` merge is a plain hidden matrix, so the plan of a bidirectional
-/// stack gives Muon one weight per such pair. A `Mean` merge has no parameters,
-/// so it adds no spec.
+/// stack gives Muon the merge of each real layer. A `Mean` merge has no
+/// parameters, so it adds no spec.
 #[cfg(feature = "optim")]
 #[test]
 fn bidi_plan_holds_the_cat_linear_spec_only_for_cat_linear_merges() {
-    use crate::modules::BidiShape;
     use crate::optim::ProjSpec;
     use OutputMergeConfig::{CatLinear, Mean};
 
     let device = test_device();
     let spec = ProjSpec::path_whole("CatLinear.weight", D_MODEL);
-    for (merges, n_weights) in [
-        (vec![CatLinear, CatLinear], 2),
-        (vec![CatLinear, Mean], 1),
-        (vec![Mean, Mean], 0),
-    ] {
-        let shape = BidiShape::new(4, merges);
-        let plan = shape.muon_plan(&block_config());
+    for (merge, n_weights) in [(CatLinear, 2), (Mean, 0)] {
+        let shape = NetworkShape::new(2);
+        let plan = shape.muon_plan(&bidi_config(merge.clone()));
         assert_eq!(plan.specs.contains(&spec), n_weights > 0);
-        let report = plan.describe(&shape.init(block_config(), &device));
+        let report = plan.describe(&shape.init(bidi_config(merge), &device));
         let selected = report
             .lines()
             .filter(|l| l.contains("CatLinear.weight") && l.contains("muon[all:8]"))
@@ -182,26 +177,23 @@ fn muon_updates_an_untied_projection_one_copy_at_a_time() {
     assert!(diff > dtype_tol(TOL), "copies 0 and 1 differ by {diff} after the training step: they stay tied");
 }
 
-/// Each pair of a bidirectional stack holds one block for each direction. Real
-/// layer 0 holds the block of the straight pass, and real layer 1 holds the
-/// block of the reversed pass. Each block spec of the plan selects each of the
-/// two blocks once. A bidirectional stack holds no I/O weight.
+/// A bidirectional block holds one inner block for each pass, under the
+/// `block.` of its layer. Each block spec of the plan selects each of the two
+/// inner blocks once. A bidirectional stack holds no I/O weight.
 #[test]
 fn bidi_plan_fits_the_model() {
-    use crate::modules::BidiShape;
-
     let device = test_device();
-    let shape = BidiShape::new(2, OutputMergeConfig::cat_linear(2));
-    let plan = shape.muon_plan(&block_config());
-    let params = float_params(&shape.init(block_config(), &device));
+    let shape = NetworkShape::new(1);
+    let plan = shape.muon_plan(&bidi_config(OutputMergeConfig::CatLinear));
+    let params = float_params(&shape.init(bidi_config(OutputMergeConfig::CatLinear), &device));
 
     for spec in plan.specs.iter().filter(|spec| spec.scope == ProjScope::Block) {
         let hits = selected(spec, &params);
-        assert_eq!(hits.len(), 2, "the spec `{}` selects one block for each direction", spec.path);
-        for direction in ["real_layers.0.block.", "real_layers.1.block."] {
+        assert_eq!(hits.len(), 2, "the spec `{}` selects one inner block for each pass", spec.path);
+        for pass in ["real_layers.0.block.straight.", "real_layers.0.block.reversed."] {
             assert!(
-                hits.iter().any(|param| param.path.starts_with(direction)),
-                "the spec `{}` does not select the block under `{direction}`",
+                hits.iter().any(|param| param.path.starts_with(pass)),
+                "the spec `{}` does not select the inner block under `{pass}`",
                 spec.path,
             );
         }

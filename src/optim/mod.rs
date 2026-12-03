@@ -163,16 +163,17 @@ impl From<Sgd> for Fallback {
 /// projection.
 ///
 /// It holds the specs of a *block* config
-/// ([`BlockConfig::muon_projections`]). The `muon_plan` of a shape also adds
-/// the specs of the shape: the feed-forward ([`NetworkShape::muon_plan`],
-/// through [`Self::with_mlp`]) and a `CatLinear` output merge
-/// ([`BidiShape::muon_plan`]). The specs match as path substrings, so the plan
-/// is independent of the network topology. They cover a plain stack, a
-/// virtual-layer stack, and a bidirectional stack alike.
+/// ([`BlockConfig::muon_projections`]). The specs of a bidirectional block
+/// also hold its `CatLinear` output merge
+/// ([`BidiBlockConfig`](crate::modules::BidiBlockConfig)). The `muon_plan` of
+/// a shape also adds the specs of the shape: the feed-forward
+/// ([`NetworkShape::muon_plan`], through [`Self::with_mlp`]). The specs match
+/// as path substrings, so the plan is independent of the network topology.
+/// They cover a plain stack, a virtual-layer stack, and a bidirectional stack
+/// alike.
 ///
 /// [`BlockConfig::muon_projections`]: crate::modules::BlockConfig::muon_projections
 /// [`NetworkShape::muon_plan`]: crate::modules::NetworkShape::muon_plan
-/// [`BidiShape::muon_plan`]: crate::modules::BidiShape::muon_plan
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MuonPlan {
     /// The fused projections (and the plain weights) that Muon can update.

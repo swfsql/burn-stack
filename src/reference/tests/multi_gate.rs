@@ -1,5 +1,5 @@
-//! Multi-Gate Residuals in a stack: in `Layers`, in the pairs of a
-//! bidirectional stack, and with the class markers.
+//! Multi-Gate Residuals in a stack: in `Layers`, in a bidirectional stack,
+//! and with the class markers.
 
 use super::*;
 use crate::modules::{Layer, Residuals};
@@ -18,20 +18,12 @@ fn multi_gate_modules(residuals: &Residuals) -> &crate::modules::MultiGate {
     }
 }
 
-/// A bidirectional stack of 2 real pairs with mean merges.
-fn bidi_builder(class_latents: Vec<ClassLatent>, residuals: ResidualsConfig) -> BidiLayersBuilder<RefBlockConfig> {
-    let n_real_layers = 4;
-    BidiLayersBuilder {
-        n_real_layers,
-        n_virtual_layers: None,
-        block: block_config(),
-        ignore_first_residual: false,
-        ignore_last_residual: false,
-        outputs_merge: OutputMergeConfig::mean(n_real_layers),
-        class_latents,
-        residuals,
-        untied: Vec::new(),
-    }
+/// A bidirectional stack of 2 real layers with mean merges.
+fn bidi_builder(
+    class_latents: Vec<ClassLatent>,
+    residuals: ResidualsConfig,
+) -> LayersBuilder<BidiBlockConfig<RefBlockConfig>> {
+    LayersBuilder { class_latents, residuals, ..LayersBuilder::new(2, bidi_config(OutputMergeConfig::Mean)) }
 }
 
 /// Multi-Gate swaps the additive skip for a convex mean-pool over `k` streams,
@@ -159,18 +151,18 @@ fn layers_multi_gate_streams_are_distinct() {
     assert!(diff > dtype_tol(1e-3), "the stack must not collapse to one lerped stream: {diff}");
 }
 
-/// A bidirectional stack puts its residuals between its pairs: the unit of
-/// Multi-Gate is the pair, not the layer. So the stack has one Multi-Gate
-/// module for each real pair, and the gradient reaches each layer and each
-/// Multi-Gate module.
+/// A bidirectional stack puts its residuals between its layers. Each layer
+/// runs both passes of its bidirectional block. So the stack has one
+/// Multi-Gate module for each real layer, and the gradient reaches each layer
+/// and each Multi-Gate module.
 #[test]
 fn bidi_multi_gate_forward_and_grads() {
     let device = test_device().autodiff();
-    // Two streams over two pairs: the first pair accumulates (the input and its
-    // own output), and the second pair mixes.
+    // Two streams over two layers: the first layer accumulates (the input and
+    // its own output), and the second layer mixes.
     let layers = bidi_builder(Vec::new(), multi_gate(2, 0.0, false)).init(&device);
     let mg = multi_gate_modules(&layers.residuals);
-    assert_eq!(mg.layers.len(), layers.real_layers.len() / 2, "one Multi-Gate module for each pair");
+    assert_eq!(mg.layers.len(), layers.real_layers.len(), "one Multi-Gate module for each real layer");
 
     let (y, _) = layers.forward(randn3(2, 5, &device), None, (), None, None);
     assert_eq!(y.dims(), [2, 5, D_MODEL]);
@@ -181,16 +173,16 @@ fn bidi_multi_gate_forward_and_grads() {
     }
     assert!(
         mg.layers[0].w_alpha.val().grad(&grads).is_some(),
-        "no gradient reaches the pool query of the pair that accumulates",
+        "no gradient reaches the pool query of the layer that accumulates",
     );
     assert!(
         mg.layers[1].w_beta.val().grad(&grads).is_some(),
-        "no gradient reaches the gate query of the pair that mixes",
+        "no gradient reaches the gate query of the layer that mixes",
     );
 }
 
 /// In a bidirectional stack with Multi-Gate, the class latents enter below the
-/// first pair. So they make the sequence longer, and seed the streams.
+/// first layer. So they make the sequence longer, and seed the streams.
 #[test]
 fn bidi_multi_gate_class_latents_forward() {
     let device = test_device();

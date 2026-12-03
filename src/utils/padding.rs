@@ -251,9 +251,8 @@ impl Padding {
     }
 
     /// The same positions, read right to left in each row: its real tokens
-    /// reversed, its padding still last. The reversed pass of a bidirectional
-    /// pair reads them in this order (see
-    /// [`BidiLayers`](crate::modules::BidiLayers)).
+    /// reversed, its padding still last. The reversed pass of a
+    /// [`BidiBlock`](crate::modules::BidiBlock) reads them in this order.
     ///
     /// Its batch-wide order does not change. Only the place of each position
     /// in its row changes.

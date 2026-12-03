@@ -221,12 +221,10 @@ pub(crate) enum StraightThroughCarry<const R: usize, const S: usize> {
 /// Where a residual join runs in its stack.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct JoinAt {
-    /// The virtual index of the layer. In a bidirectional stack, the virtual
-    /// index of the pair.
+    /// The virtual index of the layer.
     pub(crate) virtual_idx: usize,
-    /// The real index of the layer. In a bidirectional stack, the real index of
-    /// the pair. With `virtual_idx`, it selects the MGR module
-    /// ([`MultiGate::module_index`]).
+    /// The real index of the layer. With `virtual_idx`, it selects the MGR
+    /// module ([`MultiGate::module_index`]).
     pub(crate) real_idx: usize,
     /// `true`: this is the first layer, and its skip is suppressed.
     pub(crate) first: bool,

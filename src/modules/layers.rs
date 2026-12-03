@@ -870,7 +870,7 @@ impl<M: Block> Layers<M> {
 /// each slot, so each slot has its own buffers. The block is that of the
 /// first application of `layer`. The tensors of an untied block hold the copy
 /// of every application, and this view holds one copy.
-pub(crate) fn zero_caches_for<M: Block>(
+fn zero_caches_for<M: Block>(
     layer: &Layer<M>,
     n: usize,
     batch: usize,

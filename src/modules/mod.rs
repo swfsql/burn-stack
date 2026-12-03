@@ -1,26 +1,29 @@
 //! # Composition modules
 //!
 //! The block-generic composition types ([`Layer`], [`Layers`],
-//! [`LatentNetwork`]/[`VocabNetwork`], [`BidiLayers`], [`Residuals`]) plus the
+//! [`LatentNetwork`]/[`VocabNetwork`], [`BidiBlock`], [`Residuals`]) plus the
 //! shared neural pieces that they use (activations, norms, losses, small
 //! tensor helpers).
 //!
 //! The layer, the layer stacks and the networks take the block `M: `[`Block`]
 //! as a type parameter. Their forward needs only this trait. Their step,
 //! their prime and their packed rows need [`CausalBlock`]. A family
-//! implements both traits to join the crate.
+//! implements both traits to join the crate. A [`BidiBlock`] of the blocks of
+//! a family is a block and not a causal block, so a bidirectional stack is a
+//! `Layers<BidiBlock<M>>`.
 //!
 //! The [`shape`] types are their *serializable* counterparts
-//! ([`NetworkShape`]/[`LatentShape`]/[`VocabShape`]/[`BidiShape`]): the same
-//! knobs, with the block generic split off. So the model config of a consumer
-//! is the pair `{ shape, block }`, and no family restates the architecture.
+//! ([`NetworkShape`]/[`LatentShape`]/[`VocabShape`]): the same knobs, with the
+//! block generic split off. So the model config of a consumer is the pair
+//! `{ shape, block }`, and no family restates the architecture.
 
 use burn::config::Config;
 use burn::prelude::*;
 
 /// Custom activations (fp16-stable `silu` / `softplus` / `log_sigmoid`).
 pub mod activation;
-/// Bidirectional layer stacks (straight + reversed passes, merged per pair).
+/// Bidirectional blocks: a straight pass and a reversed pass, with their
+/// outputs merged ([`BidiBlock`]).
 pub mod bidi;
 /// The cache traversal ([`CacheTensors`]) and the backend hop that follows
 /// from it.
@@ -72,7 +75,7 @@ pub use norm::rms_norm::{RmsNorm, RmsNormConfig};
 pub use norm::rms_norm_gated::{RmsNormGated, RmsNormGatedConfig};
 pub use norm::rms_score::{normed_score, rms_denom, score_scale};
 
-pub use bidi::{BidiLayerPair, BidiLayers, BidiLayersBuilder, OutputMerge, OutputMergeConfig};
+pub use bidi::{BidiBlock, BidiBlockConfig, BidiCache, OutputMerge, OutputMergeConfig};
 pub use cache::{
     CacheTensors, TensorZip, cache_detach, cache_device, cache_from_inner, cache_to_inner, lift,
 };
@@ -84,7 +87,7 @@ pub use layer::{Layer, LayerUntied};
 pub use layers::{Layers, LayersBuilder};
 pub use multi_gate::{MultiGate, MultiGateResidual, MultiGateResidualConfig};
 pub use residuals::{Residuals, ResidualsConfig};
-pub use shape::{BidiShape, LatentShape, NetworkShape, VocabShape};
+pub use shape::{LatentShape, NetworkShape, VocabShape};
 pub use network::{
     LatentNetwork, LatentNetworkBuilder, VocabNetwork, VocabNetworkBuilder,
 };
@@ -94,7 +97,7 @@ pub use network::{
 ///
 /// Implement it once for each family (a selective SSM, a form of attention, a
 /// gated convolution, …). Then the forward of each container applies
-/// unchanged: layers, layer stacks, bidirectional pairs, latent/vocab
+/// unchanged: layers, layer stacks, bidirectional blocks, latent/vocab
 /// networks, class markers, the gradient horizon, the Muon plan. The step,
 /// the prime, the packed rows and the H-Net also need [`CausalBlock`].
 ///

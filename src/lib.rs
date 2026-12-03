@@ -4,7 +4,7 @@
 //!
 //! - the Pre-LN [`Layer`](modules::Layer),
 //! - the layer stack [`Layers`](modules::Layers),
-//! - bidirectional pairs,
+//! - bidirectional blocks,
 //! - latent/vocabulary networks,
 //! - multi-stream gated residuals,
 //! - class markers,
@@ -41,13 +41,14 @@
 //! Layers<M>         a stack of N virtual layers over R real layers
 //! Layer<M>          Pre-LN sub-blocks: Block(RMSNorm(x)), then the optional
 //!                   SwiGLU MLP over norm2. Layers owns the outer residual
-//! M: Block          the block of a family, supplied by the caller
+//! M: Block          the block of a family, supplied by the caller, or a
+//!                   BidiBlock<M> of such blocks
 //! ```
 //!
 //! ## Three calls
 //!
-//! Every layer and network (except the forward-only bidirectional stack) has
-//! three calls:
+//! Every layer and network has three calls. Over a block that is not causal,
+//! for example a bidirectional block, only `forward()` compiles:
 //!
 //! - `forward()`: parallel, for training and prefill. It needs a `Block`.
 //! - `step()`: recurrent, token-by-token decode, O(state)/token. It needs a
@@ -92,14 +93,12 @@ pub mod utils;
 /// types and the three block traits into scope.
 pub mod prelude {
     pub use crate::modules::{
-        BidiLayerPair, BidiLayers, Block, BlockConfig, CacheTensors, CausalBlock, GatedMlp,
+        BidiBlock, BidiBlockConfig, Block, BlockConfig, CacheTensors, CausalBlock, GatedMlp,
         GatedMlpConfig,
         LatentNetwork, Layer, LayerUntied, Layers, LayersBuilder, MultiGateResidualConfig, OutputMerge,
         OutputMergeConfig, Residuals, ResidualsConfig, RmsNorm, RmsNormConfig, VocabNetwork,
     };
-    pub use crate::utils::{
-        BidiSchedule, ClassLatent, ClassToken, GradHorizon, InitPolicy, Schedule,
-    };
+    pub use crate::utils::{ClassLatent, ClassToken, GradHorizon, InitPolicy, Schedule};
 
     #[cfg(feature = "optim")]
     pub use crate::optim::{MuonPlan, ProjSpec, SubProjection, muon_config};

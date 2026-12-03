@@ -8,11 +8,12 @@ to a particular family:
 ```text
 VocabNetwork<M>   embedding → Layers<M> → final RMSNorm → LM head → logits
 LatentNetwork<M>  in_proj → Layers<M> → [norm_f] → out_proj   (continuous I/O)
-BidiLayers<M>     paired straight (→) / reversed (←) stacks, merged per pair
 Layers<M>         N virtual layers over R real layers
 Layer<M>          Pre-LN sub-blocks: Block(RMSNorm(x)), then the optional
                   SwiGLU MLP over norm2. Layers owns the outer residual
 M: Block          the block of a family, supplied by you
+BidiBlock<M>      a block: a straight (→) and a reversed (←) pass of M, merged.
+                  A bidirectional stack is a Layers<BidiBlock<M>>
 ```
 
 It also has the parts that those need:

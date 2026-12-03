@@ -40,8 +40,7 @@ fn bidi_configs() -> Vec<BidiBlockConfig<RefBlockConfig>> {
 }
 
 /// A bidirectional block is a block and not a causal block. It keeps each
-/// contract on [`Block`], with each merge, with a shared block or with two
-/// inner blocks, and around a tied or an untied inner block.
+/// contract on [`Block`] in each setting of [`bidi_configs`].
 #[test]
 fn bidi_blocks_keep_the_contracts_on_block() {
     for config in bidi_configs() {

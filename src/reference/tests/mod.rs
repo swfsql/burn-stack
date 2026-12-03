@@ -18,7 +18,9 @@
 //!   stack,
 //! - `multi_gate.rs`: Multi-Gate Residuals in `Layers` and in a bidirectional
 //!   stack, and with the class markers,
-//! - `bidi.rs`: bidirectional pairing, and the ignored residuals of a pair,
+//! - `bidi.rs`: a bidirectional block against its inner blocks, and a
+//!   bidirectional stack with the mechanisms of a layer stack, its merges
+//!   and its ignored residuals,
 //! - `class.rs`: class-marker placement in a forward, in a step and in a
 //!   prime,
 //! - `untied.rs`: the untied copies of a parameter,
@@ -33,13 +35,13 @@
 //! The helpers below and the imports of this file serve every file.
 
 use super::*;
-use crate::modules::bidi::{BidiLayersBuilder, OutputMergeConfig};
+use crate::modules::bidi::{BidiBlockConfig, OutputMergeConfig};
 use crate::modules::{
     GatedMlpConfig, LatentNetworkBuilder, LayerUntied, Layers, LayersBuilder, ResidualsConfig,
     VocabNetworkBuilder, cache_detach,
 };
 use crate::utils::test_helpers::{dtype_tol, max_abs_diff, max_rel_diff};
-use crate::utils::{BidiSchedule, ClassLatent, ClassToken, GradHorizon, Packed, Schedule};
+use crate::utils::{ClassLatent, ClassToken, GradHorizon, Packed, Schedule};
 use burn::module::{ModuleMapper, ModuleVisitor, Param};
 use burn::tensor::{Distribution, Gradients};
 use crate::utils::test_helpers::test_device;
@@ -61,6 +63,11 @@ const TOL: f32 = 1e-4;
 
 fn block_config() -> RefBlockConfig {
     RefBlockConfig::new(D_MODEL)
+}
+
+/// A bidirectional block of [`RefBlock`]s with `merge`.
+fn bidi_config(merge: OutputMergeConfig) -> BidiBlockConfig<RefBlockConfig> {
+    BidiBlockConfig::new(block_config(), merge)
 }
 
 fn layers_builder(n_real: usize) -> LayersBuilder<RefBlockConfig> {

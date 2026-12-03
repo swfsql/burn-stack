@@ -266,18 +266,27 @@ The gate of one residual stream in Multi-Gate Residuals. It sets how far that
 stream moves towards the output of a layer.
 _Avoid_: mixer
 
-### Bidirectional stacks
+### Bidirectional blocks
 
-**Bidirectional pair**:
-A straight pass and a reversed pass over the same sequence, with their
-outputs merged.
+**Bidirectional block**:
+A block that runs the blocks of one family over the same sequence in two
+passes, a straight pass and a reversed pass. It merges their outputs. It is
+not a causal block.
+_Avoid_: bidirectional pair, bidirectional layer
+
+**Inner block**:
+A block that a bidirectional block runs in a pass. Each pass has its own inner
+block, or both passes share one.
+
+**Bidirectional stack**:
+A layer stack of bidirectional blocks.
 
 **Straight pass**:
-The pass of a bidirectional pair that reads the sequence in order.
+The pass of a bidirectional block that reads the sequence in order.
 _Avoid_: forward (for a direction)
 
 **Reversed pass**:
-The pass of a bidirectional pair that reads the sequence in reverse order.
+The pass of a bidirectional block that reads the sequence in reverse order.
 _Avoid_: backward (for a direction)
 
 ### Gradient horizon

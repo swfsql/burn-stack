@@ -25,52 +25,6 @@ fn layer_schedule() {
 }
 
 #[test]
-fn bidi_layer_schedule() {
-    use BidiSchedule::*;
-    assert_eq!(
-        (0..10)
-            .map(|i| BidiSchedule::real_idx(&StridedCyclic, i, 10, 4))
-            .collect::<Vec<_>>(),
-        vec![
-            0, 1, /**/ 2, 3, /**/ 0, 1, /**/ 2, 3, /**/ 0, 1
-        ]
-    );
-    assert_eq!(
-        (0..10)
-            .map(|i| BidiSchedule::real_idx(&StridedStretched, i, 10, 4))
-            .collect::<Vec<_>>(),
-        vec![
-            0, 1, /**/ 0, 1, /**/ 0, 1, /**/ 2, 3, /**/ 2, 3
-        ]
-    );
-    assert_eq!(
-        (0..10)
-            .map(|i| BidiSchedule::real_idx(&SymmetricCyclic, i, 10, 4))
-            .collect::<Vec<_>>(),
-        vec![
-            0, 0, /**/ 1, 1, /**/ 2, 2, /**/ 3, 3, /**/ 0, 0
-        ]
-    );
-    assert_eq!(
-        (0..10)
-            .map(|i| BidiSchedule::real_idx(&SymmetricStretched, i, 10, 4))
-            .collect::<Vec<_>>(),
-        vec![
-            0, 0, /**/ 0, 0, /**/ 1, 1, /**/ 2, 2, /**/ 3, 3
-        ]
-    );
-    let custom = vec![
-        0, 1, /**/ 2, 2, /**/ 1, 0, /**/ 0, 0, /**/ 3, 2,
-    ];
-    assert_eq!(
-        (0..10)
-            .map(|i| BidiSchedule::real_idx(&Custom(custom.clone()), i, 10, 4))
-            .collect::<Vec<_>>(),
-        custom
-    );
-}
-
-#[test]
 fn grad_horizon_depth_keeps_every_real_layer() {
     let t = |schedule: Option<&Schedule>, k: usize| {
         GradHorizon::Depth(k)
@@ -141,11 +95,6 @@ fn applications_count_each_real_layers_uses_bottom_up() {
     let apps = Schedule::Custom(vec![0, 0, 2, 0]).applications(4, 3);
     assert_eq!(apps.index, vec![0, 1, 0, 2]);
     assert_eq!(apps.count, vec![3, 1, 1]);
-    // Both passes of a bidirectional stack count against the real layer that
-    // they index: `SymmetricCyclic` runs 0 0 1 1 0 0 1 1.
-    let apps = BidiSchedule::SymmetricCyclic.applications(8, 2);
-    assert_eq!(apps.index, vec![0, 1, 0, 1, 2, 3, 2, 3]);
-    assert_eq!(apps.count, vec![4, 4]);
 }
 
 #[test]

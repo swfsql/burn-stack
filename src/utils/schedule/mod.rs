@@ -5,11 +5,8 @@
 //! layers over 12 real layers). Each virtual layer keeps its own cache, and
 //! shares the tied parameters of its real layer. A layer schedule
 //! ([`Schedule`]) maps the index of a virtual layer to the index of the real
-//! layer that it runs.
-//!
-//! For **bidirectional** stacks, [`BidiSchedule`] also interleaves the two
-//! passes: even virtual indices run the straight pass (→), and odd indices
-//! run the reversed pass (←).
+//! layer that it runs. A bidirectional stack uses the same layer schedule:
+//! each virtual layer runs both passes of its bidirectional block.
 //!
 //! Each variant has a worked example of its virtual→real map.
 //!
@@ -20,8 +17,8 @@
 //! [`Applications`] reads the map the other way (which application of its
 //! real layer each virtual layer is), for the parameters that a layer unties.
 
-/// The layer schedule of a unidirectional layer stack: the map from the index
-/// of each virtual layer to the index of its real layer.
+/// The layer schedule of a layer stack: the map from the index of each
+/// virtual layer to the index of its real layer.
 #[derive(Default, Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum Schedule {
     /// Runs the real layers in order, and starts again at real layer 0 after
@@ -193,102 +190,6 @@ impl GradHorizon {
                 tracked
             }
         }
-    }
-}
-
-/// The layer schedule of a bidirectional layer stack. It interleaves the
-/// straight pass (→, even indices) and the reversed pass (←, odd indices).
-#[derive(Default, Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub enum BidiSchedule {
-    /// Even virtual layers run the straight pass (→) on the even real layers,
-    /// and odd virtual layers run the reversed pass (←) on the odd real
-    /// layers. Each pass cycles over its real layers.
-    ///
-    /// # Example
-    /// - virtual len = 10, real len = 4:\
-    ///   `   →    ←      →    ←        →    ←      →    ←        →    ←          `\
-    ///   `[(0⇒0, 1⇒1), (2⇒2, 3⇒3)], [(4⇒0, 5⇒1), (6⇒2, 7⇒3)], [(8⇒0, 9⇒1), (...)]`
-    #[default]
-    StridedCyclic,
-    /// Even virtual layers run the straight pass (→) on the even real layers,
-    /// and odd virtual layers run the reversed pass (←) on the odd real
-    /// layers. Each pass stretches its real layers over its virtual layers.
-    ///
-    /// # Example
-    /// - virtual len = 10, real len = 4:\
-    ///   `   →    ←      →    ←      →    ←        →    ←      →    ←          `\
-    ///   `[(0⇒0, 1⇒1), (2⇒0, 3⇒1), (4⇒0, 5⇒1)], [(6⇒2, 7⇒3), (8⇒2, 9⇒3), (...)]`
-    StridedStretched,
-    /// Each bidirectional pair (the virtual layers `2i` and `2i + 1`) runs one
-    /// real layer for its straight pass (→) and its reversed pass (←). The
-    /// pairs cycle over the real layers.
-    ///
-    /// # Example
-    /// - virtual len = 10, real len = 4:\
-    ///   `   →    ←      →    ←      →    ←      →    ←        →    ←          `\
-    ///   `[(0⇒0, 1⇒0), (2⇒1, 3⇒1), (4⇒2, 5⇒2), (6⇒3, 7⇒3)], [(8⇒0, 9⇒0), (...)]`
-    SymmetricCyclic,
-    /// Each bidirectional pair (the virtual layers `2i` and `2i + 1`) runs one
-    /// real layer for its straight pass (→) and its reversed pass (←). The
-    /// real layers stretch over the pairs.
-    ///
-    /// # Example
-    /// - virtual len = 10, real len = 4:\
-    ///   `   →    ←      →    ←       →    ←               →    ←        →    ←   `\
-    ///   `[(0⇒0, 1⇒0), (2⇒0, 3⇒0)],[(4⇒1, 5⇒1), (...)], [(6⇒2, 7⇒2)], [(8⇒3, 9⇒3)]`
-    SymmetricStretched,
-    /// Takes the real layer of each virtual layer from the index vector.
-    ///
-    /// # Example
-    /// - virtual len = 10, real len = 4, custom = `[0, 1, 2, 2, 1, 0, 0, 0, 3, 2]`:\
-    ///   `   →    ←        →    ←        →    ←        →    ←        →    ←            `\
-    ///   `[(0⇒0, 1⇒1)], [(2⇒2, 3⇒2)], [(4⇒1, 5⇒0)], [(6⇒0, 7⇒0)], [(8⇒3, 9⇒2)], [(...)]`
-    Custom(Vec<usize>),
-}
-
-impl BidiSchedule {
-    /// Map `virtual_idx` (in `0..virtual_len`) to a real layer index in
-    /// `0..real_len`. An even `virtual_idx` runs the straight pass, and an odd
-    /// one runs the reversed pass. The layer schedule cycles or stretches over
-    /// the outer index `virtual_idx / 2`.
-    pub fn real_idx(&self, virtual_idx: usize, virtual_len: usize, real_len: usize) -> usize {
-        let virtual_outer_idx = virtual_idx / 2;
-        let virtual_outer_len = virtual_len / 2;
-        match self {
-            BidiSchedule::StridedCyclic => {
-                let odd_len = real_len / 2;
-                let even_len = odd_len + real_len % 2;
-                let is_even = virtual_idx.is_multiple_of(2);
-                if is_even {
-                    (virtual_outer_idx % even_len) * 2
-                } else {
-                    (virtual_outer_idx % odd_len) * 2 + 1
-                }
-            }
-            BidiSchedule::StridedStretched => {
-                let odd_len = real_len / 2;
-                let even_len = odd_len + real_len % 2;
-                let is_even = virtual_idx.is_multiple_of(2);
-                if is_even {
-                    ((virtual_outer_idx * even_len) / virtual_outer_len) * 2
-                } else {
-                    ((virtual_outer_idx * odd_len) / virtual_outer_len) * 2 + 1
-                }
-            }
-            BidiSchedule::SymmetricCyclic => virtual_outer_idx % real_len,
-            BidiSchedule::SymmetricStretched => (virtual_outer_idx * real_len) / virtual_outer_len,
-            BidiSchedule::Custom(map) => *map.get(virtual_idx).unwrap(),
-        }
-    }
-
-    /// The [`Applications`] of this layer schedule over `virtual_len` virtual
-    /// layers, with both passes counted against the real layer that they
-    /// index.
-    pub fn applications(&self, virtual_len: usize, real_len: usize) -> Applications {
-        Applications::new(
-            (0..virtual_len).map(|i| self.real_idx(i, virtual_len, real_len)),
-            real_len,
-        )
     }
 }
 

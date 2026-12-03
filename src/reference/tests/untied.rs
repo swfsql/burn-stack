@@ -192,36 +192,41 @@ fn untied_copies_stay_plain_on_a_plain_device() {
     assert!(!layers.real_layers[0].block.gate_proj.weight.val().is_autodiff());
 }
 
-/// Both directions of a bidirectional pair are applications of the real layer
-/// that they index. An untied bidi stack reads every copy that it holds, and
-/// each copy trains.
+/// Both passes of a bidirectional block run in one application of its real
+/// layer. So a real layer holds one copy of each untied parameter for each
+/// virtual layer that runs it, not for each pass. Under `shared_block`, both
+/// passes of one application read one copy of the one inner block. With two
+/// inner blocks, each inner block holds its own copies. An untied
+/// bidirectional stack reads every copy that it holds, and each copy trains.
 #[test]
 fn bidi_untied_copies_each_train() {
     let device = test_device().autodiff();
-    let layers = BidiLayersBuilder {
-        n_real_layers: 2,
-        n_virtual_layers: Some((6, BidiSchedule::SymmetricCyclic)),
-        block: block_config().with_untied(vec![RefUntied::Decay]),
-        ignore_first_residual: false,
-        ignore_last_residual: false,
-        outputs_merge: vec![OutputMergeConfig::Mean],
-        class_latents: Vec::new(),
-        residuals: ResidualsConfig::Standard,
-        untied: vec![LayerUntied::Norm],
-    }
-    .init(&device);
-    // `SymmetricCyclic` runs 0 0 1 1 0 0.
-    let counts: Vec<_> = layers.real_layers.iter().map(|l| l.n_applications).collect();
-    assert_eq!(counts, vec![4, 2]);
+    for shared_block in [true, false] {
+        let inner = block_config().with_untied(vec![RefUntied::Decay]);
+        let layers = LayersBuilder {
+            n_virtual_layers: Some((3, Schedule::Cyclic)),
+            untied: vec![LayerUntied::Norm],
+            ..LayersBuilder::new(2, BidiBlockConfig::new(inner, OutputMergeConfig::Mean).with_shared_block(shared_block))
+        }
+        .init(&device);
+        // `Cyclic` runs 0 1 0.
+        let counts: Vec<_> = layers.real_layers.iter().map(|l| l.n_applications).collect();
+        assert_eq!(counts, vec![2, 1], "shared block {shared_block}: one application for each virtual layer");
 
-    let (y, _) = layers.forward(randn3(2, 4, &device), None, (), None, None);
-    let grads = y.sum().backward();
-    for layer in &layers.real_layers {
-        for param in [&layer.norm.gamma, &layer.block.decay_raw] {
-            let g = param.val().grad(&grads).expect("untied gradient");
-            for copy in g.chunk(layer.n_applications, 0) {
-                let peak = copy.abs().max().into_scalar::<f32>();
-                assert!(peak > 0.0, "every application trains its own copy");
+        let (y, _) = layers.forward(randn3(2, 4, &device), None, (), None, None);
+        let grads = y.sum().backward();
+        for (i, layer) in layers.real_layers.iter().enumerate() {
+            let n = layer.n_applications;
+            let blocks = std::iter::once(&layer.block.straight).chain(&layer.block.reversed);
+            let params = std::iter::once(&layer.norm.gamma).chain(blocks.map(|block| &block.decay_raw));
+            for param in params {
+                let label = format!("shared block {shared_block}, real layer {i}");
+                assert_eq!(param.val().dims(), [n * D_MODEL], "{label}: one copy for each application");
+                let g = param.val().grad(&grads).expect("untied gradient");
+                for copy in g.chunk(n, 0) {
+                    let peak = copy.abs().max().into_scalar::<f32>();
+                    assert!(peak > 0.0, "{label}: every application trains its own copy");
+                }
             }
         }
     }

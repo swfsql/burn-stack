@@ -211,7 +211,7 @@ impl ClassCursor {
 ///
 /// ```text
 /// network     LatentNetwork's own ClassTokens  (before `in_proj`)
-/// stack       Layers'/BidiLayers' own ClassLatents
+/// stack       Layers' own ClassLatents
 /// ```
 ///
 /// [`Self::full_len`] is the length of the user sequence given to the

@@ -4,7 +4,7 @@
 //! the same caches and gradients. The tests compose [`RefBlock`], so they pin
 //! the half of the contract that belongs to the containers.
 
-use crate::modules::bidi::{BidiLayersBuilder, OutputMergeConfig};
+use crate::modules::bidi::{BidiBlockConfig, OutputMergeConfig};
 use crate::modules::{LatentNetworkBuilder, Layers, LayersBuilder, ResidualsConfig};
 use crate::reference::{RefBlock, RefBlockConfig, RefCache};
 use crate::utils::class::{ClassMarker, class_window_plan};
@@ -263,22 +263,16 @@ fn padded_latent_network_is_each_row_alone() {
     );
 }
 
-/// The reversed pass reads each row from its own last real token. It does
-/// not start at the last position of the batch, because the padding would
-/// then come first.
+/// The reversed pass of a bidirectional block reads each row from its own
+/// last real token. It does not start at the last position of the batch,
+/// because the padding would then come first. The caches of both passes of
+/// each layer are those of the row alone.
 #[test]
-fn padded_bidi_layers_are_each_row_alone() {
+fn padded_bidi_stack_is_each_row_alone() {
     let device = test_device().autodiff();
-    let layers = BidiLayersBuilder {
-        n_real_layers: 4,
-        n_virtual_layers: None,
-        block: RefBlockConfig::new(D_MODEL),
-        ignore_first_residual: false,
-        ignore_last_residual: false,
-        outputs_merge: vec![OutputMergeConfig::CatLinear; 2],
+    let layers = LayersBuilder {
         class_latents: vec![ClassLatent::Start, ClassLatent::End, ClassLatent::Middle],
-        residuals: ResidualsConfig::Standard,
-        untied: Vec::new(),
+        ..LayersBuilder::new(2, BidiBlockConfig::new(RefBlockConfig::new(D_MODEL), OutputMergeConfig::CatLinear))
     }
     .init(&device);
     check_each_row_alone(
@@ -286,7 +280,10 @@ fn padded_bidi_layers_are_each_row_alone() {
         &LENS,
         D_MODEL,
         |len| place(users(len), &layers.class_latents, 0),
-        |x, pad| layers.forward(x, None, (), None, pad),
+        |x, pad| {
+            let (y, caches) = layers.forward(x, None, (), None, pad);
+            (y, caches.into_iter().flat_map(|cache| [cache.straight, cache.reversed]).collect())
+        },
     );
 }
 

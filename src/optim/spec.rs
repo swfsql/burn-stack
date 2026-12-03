@@ -14,20 +14,20 @@ use burn::module::ParamGroup;
 
 /// The field names that hold a [`Block`](crate::modules::Block).
 ///
-/// [`Layer`](crate::modules::Layer) holds one (`block`).
-/// [`BidiLayerPair`](crate::modules::bidi::BidiLayerPair) holds a pair. A
-/// block weight that matches under any of them makes a [`ProjSpec`]
-/// independent of the container. So one plan covers a plain stack, a
-/// virtual-layer stack, and a bidirectional stack alike, including
-/// hand-written models built from these pieces. Every entry ends in
-/// `"block."`, which is what [`ProjSpec::predicates`] matches on.
-pub const BLOCK_CONTAINERS: [&str; 3] = ["block.", "straight_block.", "reverse_block."];
+/// [`Layer`](crate::modules::Layer) holds one (`block`). A block weight that
+/// matches under it makes a [`ProjSpec`] independent of the container. So one
+/// plan covers a plain stack, a virtual-layer stack, and a bidirectional stack
+/// alike, including hand-written models built from these pieces. The inner
+/// blocks of a [`BidiBlock`](crate::modules::BidiBlock) are under the `block.`
+/// of its layer. [`ProjSpec::predicates`] matches on the one entry,
+/// `"block."`.
+pub const BLOCK_CONTAINERS: [&str; 1] = ["block."];
 
 /// Where in the module tree the path of a [`ProjSpec`] is anchored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProjScope {
-    /// A weight of the block: the spec matches the path under each of
-    /// [`BLOCK_CONTAINERS`].
+    /// A weight of the block: the spec matches the path under the block
+    /// container ([`BLOCK_CONTAINERS`]).
     Block,
     /// Any other weight: the spec matches the path as a plain substring of
     /// the parameter path (the layer MLP, a bidirectional merge, …).
@@ -163,10 +163,11 @@ impl ProjSpec {
     ///
     /// Two substrings, not one concatenation, because a block need not sit
     /// *directly* under the container field. A block that is an `enum` carries
-    /// its variant name in between (`block.<Variant>.in_proj.weight`). A
+    /// its variant name in between (`block.<Variant>.in_proj.weight`), and an
+    /// inner block carries its pass (`block.straight.in_proj.weight`). A
     /// single `"block.in_proj.weight"` predicate would miss it, silently, and
-    /// leave the weight on the fallback optimizer. `"block."` alone stands for
-    /// every [`BLOCK_CONTAINERS`] entry, because each one ends with it.
+    /// leave the weight on the fallback optimizer. `"block."` is the one entry
+    /// of [`BLOCK_CONTAINERS`].
     ///
     /// The [`Self::within`] scopes are more predicates of the same kind.
     pub fn predicates(&self) -> Vec<String> {

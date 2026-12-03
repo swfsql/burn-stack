@@ -64,7 +64,7 @@ pub use detach::detach_params;
 pub use init::InitPolicy;
 pub use packing::Packed;
 pub use padding::Padding;
-pub use schedule::{Applications, BidiSchedule, GradHorizon, Schedule};
+pub use schedule::{Applications, GradHorizon, Schedule};
 pub use untied::UntiedParam;
 pub use scheduler::{ConstantLr, CosineAnnealingLr, LinearLr, Lr, LrLink};
 
