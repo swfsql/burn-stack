@@ -1,6 +1,6 @@
 # 14: One stack loop for a layer and for a bidirectional pair
 
-Status: ready-for-agent
+Status: resolved
 
 Blocked by: 20
 
@@ -389,3 +389,176 @@ nothing.
   - Rejected: keep them whole on `CausalBlock`. Then no contract checks the cache
     traversal of a bidirectional block, but the backend hop of the horizon moves that
     cache.
+
+### Implementation notes
+
+BASE is `b682595`, the last commit of ticket 20 (its ADR). Two commits hold the code:
+
+1. `adf12dd` adds `BidiBlock`, `BidiCache`, `BidiBlockConfig`, the new tests and the
+   temporary agreement test. The old stack stays.
+2. The next commit deletes the old stack and the agreement test, moves the tests of
+   **References**, changes the docs and takes the version 0.49.0.
+
+- `BidiBlockConfig` also writes `Display` by hand. The derive of Burn writes it too
+  (`config_to_json`).
+- Under padding, `Layer::forward` gives the block each row in its own order, with a
+  right-padded mask. The block makes `Padding::new(pad).reversed()` from that mask. So
+  the reversed pass gathers two times, where the old pair gathered one time. A gather is
+  exact: the agreement test gives 0.
+- Under `shared_block`, `untied_params` gives those of the one block. A real layer holds
+  one copy for each virtual layer that runs it. The old stack counted each pass as an
+  application.
+- The **Burn autodiff rules** of this ticket say that a traversal that skips a cache
+  makes an op mix the backends and panic. In Burn 0.22.1, an op with a plain input and
+  an autodiff input does not panic: the plain input is a constant (§6 of
+  `docs/burn/autodiff-semantics.md`). Under mutation M5 below, the reversed cache stays
+  on the autodiff backend, and the values do not change. So the stack test with a cut
+  does not find M5. The contracts find it.
+- The ADR is `docs/adr/0012-a-bidirectional-stack-is-a-stack-of-blocks.md`. ADR-0011 is
+  the causal block of ticket 20. The title does not use "bidirectional pair", which the
+  glossary lists under _Avoid_. ADR-0011 names the bidirectional block as its example.
+- The 8 contracts on `Block` run on 4 settings (`bidi_configs`). Each pair of the three
+  choices (the merge, `shared_block`, an untied inner block) has each of its four
+  combinations once.
+- `zero_caches_for` is private: only `Layers::zero_caches` calls it.
+- The doc of `Schedule` says "a layer stack", with no "unidirectional".
+- burn-mamba does not change. Its pin stays at `3d1ab02`.
+
+### Agreement result
+
+`the_bidi_layers_and_the_stack_of_bidi_blocks_agree` ran at `adf12dd`, and the next
+commit deleted it. Its output is `tmp/t14/agreement.log`. The weights of the old stack
+got noise first, with a standard deviation of 0.3. The merges are `CatLinear`. The
+tolerance is `dtype_tol(1e-5)` with `max_rel_diff`.
+
+| case | old stack | new stack | outputs | caches |
+|---|---|---|---|---|
+| 1. no layer schedule | 4 real layers | 2 real layers | 0 | 0 |
+| 2. more virtual than real layers | `StridedStretched`, 10 over 4 | `Stretched`, 5 over 2 | 0 | 0 |
+| 3. one real layer | `SymmetricCyclic`, 6 over 1 | `shared_block`, `Cyclic`, 3 over 1 | 0 | 0 |
+| 4. a padded batch | 4 real layers, `Start`, `End` and `Middle` latents | 2 real layers, same latents | 0 | 0 |
+| 5. MGR, both residuals ignored | `StridedCyclic`, 8 over 4, 2 streams | `Cyclic`, 4 over 2 | 0 | 0 |
+
+In case 3, the old builder gives `n_real_layers / 2 = 0` merges, and the old forward
+reads merge 0. So the test set that merge by hand. The compare of each case covers each
+position, the padded ones included.
+
+### Mutation result
+
+Each new test and each moved test passed at its first run. Each run is
+`cargo test --lib --features examples-common -- --test-threads=1 bidi` (M17:
+`bidi_multi_gate`). The logs are `tmp/t14/mutation-<name>.log`. Each mutation is
+undone, and `rg MUTATION src` finds nothing. The names of the tests are short here:
+"contracts" is `bidi_blocks_keep_the_contracts_on_block`, and "test 1" to "test 4" are
+the new tests of the acceptance criteria.
+
+Round 1, on the code of `adf12dd` (the new tests, the contracts and the agreement test):
+
+| break | the tests that fail |
+|---|---|
+| M1. The reversed pass does not flip its output back. | test 1, test 2, agreement, contracts (padded rows) |
+| M2. The reversed pass starts from the zero cache. | test 1 and test 2 ("from two warm caches"), contracts (padded rows) |
+| M3. The reversed pass runs the straight block. | test 1, test 3 (`block.reversed.in_proj.weight` gets no gradient), agreement |
+| M4. `init_block` ignores `shared_block`. | test 2 |
+| M5. The traversal of `BidiCache` skips the reversed cache. | contracts (padded rows, through `cache_row`). Test 3 passes: see the implementation notes. |
+| M6. `untied_params` leaves out the reversed block. | contracts (`muon_projections_name_existing_rank_2_weights`: 8 columns, not 2 × 8) |
+| M7. The merge takes the two outputs in swapped order. | test 1, test 2, agreement |
+| M8. Under padding, the reversed pass reads each row in order. | contracts (padded rows), agreement (case 4) |
+| M9. The `CatLinear` merge skips its linear map. | test 1, test 2, test 3, test 4, and the old `bidi_virtual_pairs_share_the_real_pair_merge` |
+| M10. The block adds 1 to its output off the autodiff backend. | test 1, test 2, test 3 (the outputs with a cut), agreement, contracts (cut) |
+| M11. `NetworkShape::init` skips the init policy. | test 3 (the peak weight is 0.34) |
+
+Round 2, on the working tree of the second commit (the moved tests):
+
+| break | the tests that fail |
+|---|---|
+| M6 again | `bidi_untied_copies_each_train` (`shared_block` off), contracts |
+| M8 again | `padded_bidi_stack_is_each_row_alone`, contracts |
+| M12. `muon_projections` leaves out the `CatLinear.weight` spec. | `bidi_plan_holds_the_cat_linear_spec_only_for_cat_linear_merges` |
+| M13. Each spec of the inner block matches only under `straight.`. | `bidi_plan_fits_the_model` |
+| M14. The block detaches its output. | `bidi_multi_gate_forward_and_grads`, `bidi_untied_copies_each_train`, test 3, test 4 |
+| M15. The block adds a random draw to its output. | `bidi_virtual_forward_is_deterministic`, `bidi_ignored_residuals_drop_the_input_skip`, `padded_bidi_stack_is_each_row_alone`, test 1, test 2, test 3, contracts |
+| M16. `Layers::join_at` ignores `ignore_first_residual`. | `bidi_ignored_residuals_drop_the_input_skip` |
+| M17. `Layers::forward_rows` splices no class latents. | `bidi_multi_gate_class_latents_forward` |
+
+The review renamed the padded test from `padded_bidi_layers_are_each_row_alone` (round 2
+ran under that name). Test 3 compares with `dtype_tol(1e-6)` since the review. M10 and
+M15 change its outputs by 0.27 or more, and the other breaks fail its other checks. So
+the new tolerance changes no row of the tables.
+
+### Review
+
+`/mattpocock-skills:code-review` ran on `git diff b682595`, with one Standards agent and
+then one Spec agent. The reports are `tmp/t14/review-standards.md` and
+`tmp/t14/review-spec.md`. The Spec agent found no wrong implementation.
+
+Fixed:
+
+- Test 3 compared with `TOL = 1e-4`. It uses `dtype_tol(1e-6)` now, as the acceptance
+  criteria say.
+- The padded test name kept `bidi_layers`. It is `padded_bidi_stack_is_each_row_alone`.
+- The tensors of `OutputMerge::forward` have shape suffixes. The input of the reversed
+  pass has no name of its own (it was `x_reversed_bsd`, a tensor in order).
+- `bidi_plan_fits_the_model` says "pass", not "direction".
+- `GLOSSARY.md` has **Inner block** and **Bidirectional stack**. **Bidirectional block**
+  and the doc of `BidiBlock` say "the blocks of one family … in two passes", so they also
+  hold under `shared_block`.
+- ADR-0012 gives the cost of the rejected option "no `Config` supertrait".
+- The header list of `bidi.rs` names the backend hop.
+- The docs of `BLOCK_CONTAINERS`, `ProjScope::Block` and `ProjSpec::predicates` speak of
+  one entry. `predicates` names the inner block as a second case of a block that does
+  not sit directly under `block.`.
+- The mutations M16 to M18 are M15 to M17, as their logs. `tmp/t14.discard` tags the
+  ticket directory.
+
+Not changed:
+
+- The `BidiBlockConfig` comment "takes no generics today … When the derive takes
+  generics, it replaces them": the acceptance criteria ask for it.
+- The comment on each of the three hand-written impls: the criteria ask for "a comment
+  on these parts".
+- The cache of each pass is in the module header and in the doc of `block_forward`. The
+  criteria ask for it in the header, and the doc of the method shows in rustdoc.
+- `BLOCK_CONTAINERS` stays a list: **Names that stay** keeps it, with one entry.
+- The file name of ADR-0012 is a short form of its title, as for ADR-0007.
+- The Spec agent could not read `burn-derive` to check the serde default of
+  `shared_block`. The derive of Burn 0.22.1 (`burn-derive/src/config/analyzer_struct.rs`)
+  writes a serde struct with each field and no `#[serde(default)]`. So the JSON of a
+  derived config also needs each field, and the hand-written config agrees.
+- The public `BidiBlock::reversed_block` stays. It holds the rule of `shared_block` in
+  one place: `block_forward` and `zero_cache` call it, and a caller gets the block of
+  the reversed pass with no `match`.
+
+### Coverage result
+
+`./scripts/check.sh --coverage-base tmp/t14/coverage-base.json`. The report is the
+`--save` report of BASE `b682595` from its git worktree, with
+`--features examples-common`. The log is `tmp/t14/check-final.log`.
+
+| measure | BASE | working tree |
+|---|---|---|
+| lines | 5340 of 6996 (76.3%) | 5182 of 6815 (76.0%) |
+| branches | 411 of 688 (59.7%) | 399 of 672 (59.4%) |
+| conditions | 164 of 344 (47.7%) | 160 of 336 (47.6%) |
+
+Lost items: 3 lines, 0 branches, 0 conditions. The 3 lines are `src/modules/bidi.rs`
+160, 270 and 293. Each holds only a closing brace with no counter: the end of
+`impl Block for BidiBlock`, the end of the `match` of `OutputMerge::forward` and the end
+of `impl OutputMergeConfig`. The `git diff` of the two trees matches each of them to a
+covered closing brace of a function of the old `bidi.rs`. The code around each line runs
+in the tests. The run before the review gave 0 lost items.
+
+The covered items on changed lines are 229 lines, 14 branches and 6 conditions. They are
+the deleted code of `BidiLayers`, `BidiShape` and `BidiSchedule` (`bidi.rs`, `shape.rs`,
+`schedule/mod.rs`), the expected loss, and the signature of `zero_caches_for`
+(`layers.rs`).
+
+### Test results
+
+- `cargo test --lib --features examples-common -- --test-threads=1`: 277 passed, 0
+  failed, 4 ignored. This run is after the fixes of the review. Three tests went with the
+  old code: `bidi_virtual_pairs_share_the_real_pair_merge` (test 4 replaces it),
+  `bidi_layer_schedule` and the agreement test.
+- `./scripts/check.sh --coverage-base tmp/t14/coverage-base.json`: it passes.
+  `cargo check --all-targets --features examples-common` and
+  `cargo doc --no-deps --features examples-common` give no warnings.
