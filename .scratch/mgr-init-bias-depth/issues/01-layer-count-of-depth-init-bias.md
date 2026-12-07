@@ -1,6 +1,6 @@
 # 01: The layer count of `depth_init_bias`
 
-Status: ready-for-agent
+Status: resolved
 
 Priority: low
 
@@ -242,3 +242,93 @@ tests of `multi_gate`. Each test uses only `f64` math: no device and no
   - `MGR:281`: the scale S has 12 layers.
   - `MGR:467`: the streams merge from the attention parts and from the
     feed-forward parts.
+
+### Implementation notes
+
+The decision is reading 1, as the triage notes give it. `L` counts the residual joins
+of the stack that lerp. The variance law of the source counts the increments that a
+stream adds, and a layer of ours lerps once. The `−1` gives the sigmoid gate the
+initial gate `β₀(L) = σ(−3)·√(21/L)` of the derivation of the source. ADR-0013 records
+the decision.
+
+One commit, `38f4e13`, holds the code, the docs and the version 0.50.0.
+
+- `depth_init_bias(n_mixing_layers)` returns `−ln(1/β₀ − 1)`. The private helper
+  `initial_gate` gives `β₀(L)` and holds the assert, so a later softmax form gets the
+  same panic.
+- The panic message says "no residual join that lerps", not "no join in the mixing
+  phase". A layer with a suppressed last skip runs at the full stream count, but it
+  does not lerp. So at `n_stream = 4`, 4 virtual layers with a suppressed last skip give
+  `L = 0` with a join in the mixing phase. The test name, the message and the ADR use
+  the same phrase.
+- The brief says that a suppressed first skip makes "one more join append". In
+  `Residuals::join`, that join restarts the streams from `F_0` with no append and no
+  lerp. The next `n_stream − 1` joins append. So the doc says "one join less lerps".
+- The "layer" entry of `docs/source-terms.md` said that `n_mixing_layers` "is the stack
+  depth minus `n_stream−1`". That is wrong for a stack with virtual layers or a
+  suppressed skip. It now says that `n_mixing_layers` counts our joins that lerp,
+  "normally the virtual layers minus `n_stream−1`".
+- The "carry behavior" entry also cites `MGR:270` (the formula) and `MGR:275` (the
+  sign of each form), because its wrong port names them.
+- No caller exists. `rg -n depth_init_bias` finds none in burn-stack `src` and `docs`,
+  and none in burn-mamba `src` and `examples`.
+
+### Mutation result
+
+Tests 1 and 2 need the new signature to compile, so they passed at their first run.
+Test 3 failed at its first run: with no assert, `depth_init_bias(0)` returns NaN. Each
+run is `cargo test --lib --features examples-common -- --test-threads=1
+depth_init_bias`. The logs are `tmp/mgr-init-bias-depth/mutation-m<N>.log` and
+`slice3-red.log`. Each mutation is undone, and `rg MUTATION src` finds nothing.
+
+| break | the tests that fail |
+|---|---|
+| M1. `−2` in place of `−1` | test 1, test 2 |
+| M2. `L_BASE = 20` | test 1, test 2 |
+| M3. No `sqrt`, so `β₀ ∝ 1/L` | test 2 |
+| M4. No assert (also the red run of test 3) | test 3 |
+
+M3 keeps `L = 21` exact, so only test 2 sees the `1/√L` law.
+
+### Review
+
+`/mattpocock-skills:code-review` ran on `git diff 8e8a4e2`, with one Standards agent
+and then one Spec agent. The reports are `tmp/mgr-init-bias-depth/review-standards.md`
+and `tmp/mgr-init-bias-depth/review-spec.md`. The Spec agent found no wrong
+implementation, and it checked the math with `python3`.
+
+Fixed:
+
+- The doc of `depth_init_bias` said "two joins in each block" for a source Transformer
+  block. It now says "12 Transformer blocks, so 24 source layers, with a join after each
+  source layer".
+- The module header and the ADR said that the paper counts `L` in our joins. They now
+  quote the "lerping depth" of the paper, and the module header says that our `L`
+  counts joins (ADR-0013).
+- The panic message said "no residual join in the mixing phase". It now says "no
+  residual join that lerps" (see the implementation notes).
+- "its two sub-blocks" is now "its block and its feed-forward".
+- The doc names the constant as "the reference count 21 (`L_BASE`)".
+- The first rule of the doc starts with "Normally", because the next rule changes it.
+- `tmp/mgr-init-bias-depth.discard` tags the ticket directory.
+
+Not changed:
+
+- The name `n_mixing_layers`: the brief gives the signature.
+- "lerp" with no glossary entry: the triage notes say that no term goes to
+  `GLOSSARY.md`. The old docs also used the word.
+- The literal test values `−3.7177359186667025` and `0.02371293658878339`: the brief
+  gives them, and a literal does not repeat the formula of the code.
+- The panic string is about 112 columns wide. Other messages of the crate are as wide,
+  and the repo has no `rustfmt` config.
+
+### Test results
+
+- `./scripts/check.sh` passes after the fixes of the review. The log is
+  `tmp/mgr-init-bias-depth/check-final.log`.
+- `cargo test --lib --features examples-common -- --test-threads=1`: 280 passed, 0
+  failed, 4 ignored.
+- `cargo check`, `cargo check --all-targets`, `cargo check --features examples-common`
+  and `cargo doc --no-deps` give no warning.
+- The ticket has no coverage gate. The coverage step gives 5192 of 6819 lines, 399 of
+  672 branches and 160 of 336 conditions.
