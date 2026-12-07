@@ -52,13 +52,28 @@
 //!
 //! **Gate-bias initialisation.** As in Highway Networks, a negative
 //! `init_bias` biases the gates towards *carry* (small updates) at the start
-//! of training. The paper scales it with the number of *mixing* layers `L`
-//! (total layers minus the `n−1` accumulating ones), see
-//! [`MultiGateResidualConfig::depth_init_bias`]. The config takes `init_bias`
-//! directly, so the caller applies that formula (or picks its own). Default
-//! `0` (gates open at `σ(0)=0.5`).
+//! of training.
 //!
-//! That formula assumes one *shared* timescale for all `n` streams, which is a
+//! The paper scales the initial gate with its "lerping depth" `L`. Here, `L`
+//! counts the residual joins that lerp (ADR-0013). The variance law of the
+//! paper gives `β₀ ∝ 1/√L`, and its reference is the bias `−3` at `L = 21`.
+//! So the initial gate is `β₀(L) = σ(−3)·√(21/L)`. The sigmoid gate takes its
+//! logit:
+//!
+//! ```text
+//!   b = ln( β₀ / (1 − β₀) ) = −ln( √(L/21)·(e³+1) − 1 )
+//! ```
+//!
+//! [`MultiGateResidualConfig::depth_init_bias`] gives this bias, and its doc
+//! says how to count `L`. The formula of the paper has `−n` in place of `−1`.
+//! That formula is exact for the softmax form of the gate: there, the `n`
+//! cancels, and each stream starts at `β₀(L)`. For the sigmoid form, the `n`
+//! does not cancel. This crate has only the sigmoid form (ADR-0013).
+//!
+//! The config takes `init_bias` directly, so the caller applies this bias
+//! (or picks its own). Default `0` (gates open at `σ(0)=0.5`).
+//!
+//! The depth init assumes one *shared* timescale for all `n` streams, which is a
 //! choice for long training runs. It buys stability, because it makes the
 //! contribution of every layer small (`σ(b) ∝ 1/√L`). The streams then differ
 //! only by their seeds. [`MultiGateResidualConfig::init_bias_offset`]
@@ -298,25 +313,37 @@ pub struct MultiGateResidualConfig {
 }
 
 impl MultiGateResidualConfig {
-    /// The depth-adaptive gate bias of the paper, for the independent
-    /// (sigmoid) β gate: `−ln( √(L/21)·(e³+1) − n )`. `L = n_mixing_layers` is
-    /// the number of layers that *lerp* (the stack depth minus the `n−1`
-    /// accumulating layers), and `n = n_stream`.
+    /// The depth init of the β gate: the bias `−ln( √(L/21)·(e³+1) − 1 )`.
+    /// It starts each gate at `β₀(L) = σ(−3)·√(21/L)`. The module header
+    /// derives it.
     ///
-    /// It keeps the total per-layer increment `O(1)` (`σ(b) ∝ 1/√L`), so the
-    /// gates start biased towards *carry*, as in Highway Networks. Panics when
-    /// the stack is too shallow for the stream count (`√(L/21)·(e³+1) ≤ n`,
-    /// that is, no carry budget remains to distribute).
-    pub fn depth_init_bias(n_mixing_layers: usize, n_stream: usize) -> f64 {
-        const L_BASE: f64 = 21.0;
-        const B_BASE: f64 = -3.0;
-        let inner = (n_mixing_layers as f64 / L_BASE).sqrt() * ((-B_BASE).exp() + 1.0);
-        assert!(
-            inner > n_stream as f64,
-            "depth_init_bias: {n_mixing_layers} mixing layers are too few for \
-             {n_stream} streams. Pick a smaller `n_stream`, or set the bias directly."
-        );
-        -(inner - n_stream as f64).ln()
+    /// `L = n_mixing_layers` counts the residual joins of the stack that lerp.
+    /// Each virtual layer is one join. The caller counts `L`:
+    ///
+    /// - Normally, the first `n_stream − 1` joins append streams. So `L` is the
+    ///   count of virtual layers minus `n_stream − 1`.
+    /// - A suppressed first skip restarts the streams from `F_0` with no lerp.
+    ///   The next `n_stream − 1` joins append. So one join less lerps.
+    /// - A suppressed last skip does not change the streams. So one join less
+    ///   lerps.
+    ///
+    /// For example, one real layer that the stack applies as 4 virtual layers,
+    /// at `n_stream = 4`, gives `L = 1`.
+    ///
+    /// The reference count 21 (`L_BASE`) is the same count in the reference
+    /// model of the source. That model has 12 Transformer blocks, so 24 source
+    /// layers, with a join after each source layer. Its first 3 joins append.
+    /// A layer with an `mlp` adds the deltas of its block and its feed-forward
+    /// before its one join. The reference of the source comes from one model.
+    /// No run of this crate tunes it for a layer with an `mlp`.
+    ///
+    /// The bias keeps the total increment of the joins `O(1)` (`σ(b) ∝ 1/√L`).
+    /// So the gates start biased towards *carry*, as in Highway Networks.
+    ///
+    /// Panics when `n_mixing_layers` is 0.
+    pub fn depth_init_bias(n_mixing_layers: usize) -> f64 {
+        let beta = initial_gate(n_mixing_layers);
+        -(1.0 / beta - 1.0).ln()
     }
 
     /// Allocate the MGR parameters of one layer: `w⁽ᵝ⁾` and `w⁽ᵅ⁾` zero, and
@@ -331,6 +358,21 @@ impl MultiGateResidualConfig {
             n_stream: self.n_stream,
         }
     }
+}
+
+/// The initial β gate `β₀(L) = σ(−3)·√(21/L)` of a stack with `L` joins that
+/// lerp (see [`MultiGateResidualConfig::depth_init_bias`]). Panics when
+/// `n_mixing_layers` is 0.
+fn initial_gate(n_mixing_layers: usize) -> f64 {
+    const L_BASE: f64 = 21.0;
+    const B_BASE: f64 = -3.0;
+    assert!(
+        n_mixing_layers > 0,
+        "the depth init of the β gate needs `n_mixing_layers > 0`. A stack with no residual join that lerps has \
+         no β gate to initialise."
+    );
+    let beta_base = 1.0 / (1.0 + (-B_BASE).exp());
+    beta_base * (L_BASE / n_mixing_layers as f64).sqrt()
 }
 
 /// A stack of [`MultiGateResidual`]s for the enclosing

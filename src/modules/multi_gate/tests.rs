@@ -137,6 +137,31 @@ fn init_bias_offset_ramps_the_gates() {
     assert!((betas[n - 1] - 0.5).abs() < dtype_tol(1e-4), "last stream is σ(0) = 0.5");
 }
 
+/// At the reference of the source (21 joins that lerp), the depth init gives
+/// the reference bias `−3`.
+#[test]
+fn depth_init_bias_gives_the_reference_bias_at_the_reference_depth() {
+    let bias = MultiGateResidualConfig::depth_init_bias(21);
+    assert!((bias + 3.0).abs() < 1e-12, "bias {bias}");
+}
+
+/// The initial gate falls as `1/√L`: 4 times the joins of the reference halve
+/// it, `σ(b) = σ(−3)/2`.
+#[test]
+fn depth_init_bias_halves_the_gate_at_four_times_the_depth() {
+    let bias = MultiGateResidualConfig::depth_init_bias(84);
+    assert!((bias + 3.7177359186667025).abs() < 1e-12, "bias {bias}");
+    let gate = 1.0 / (1.0 + (-bias).exp());
+    assert!((gate - 0.02371293658878339).abs() < 1e-12, "gate {gate}");
+}
+
+/// A stack with no residual join that lerps has no β gate to initialise.
+#[test]
+#[should_panic(expected = "no residual join that lerps")]
+fn depth_init_bias_panics_with_no_join_that_lerps() {
+    MultiGateResidualConfig::depth_init_bias(0);
+}
+
 /// When each stream holds the same vector, the pool gives that vector
 /// unchanged. All streams then score alike, so `α` is uniform and the convex
 /// pool gives the vector. So a class latent in the streams gives the layer
