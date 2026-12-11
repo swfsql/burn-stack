@@ -346,6 +346,15 @@ the flags of the returned value, `train()` restores them, and `freeze()`
 disables them persistently. `no_grad()` and `set_require_grad*` do not
 touch them.
 
+### 9.5 Enum modules
+
+`crates/burn-derive/src/module/codegen_enum.rs`. `#[derive(Module)]` on an enum
+wraps each variant in a single tuple field. `visit` and `map` enter each
+variant by its variant name (`enter_module("<Variant>", "Enum:<EnumName>")`).
+So parameter paths include the variant name (for example,
+`stages.0.router.Cosine.q_proj.weight`), and `MuonPlan` path rules must match
+that path.
+
 ## 10. Recipes
 
 **Inference.** Build or load the model on a plain device, or call

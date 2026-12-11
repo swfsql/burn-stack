@@ -40,6 +40,8 @@ Feature flags (`Cargo.toml` holds the full list):
   or `../papers/multi-gate-res/tex/`.
 - [`docs/burn/autodiff-semantics.md`](docs/burn/autodiff-semantics.md): Burn
   0.22.1 device, autodiff, gradient and checkpointing rules and traps.
+- [`docs/burn/config-semantics.md`](docs/burn/config-semantics.md): Burn
+  0.22.1 `#[derive(Config)]` defaults, JSON serialization rules and traps.
 - `docs/notation.md`: tensor shape-suffix table. `docs/file-map.md`: directory
   and module map. `src/lib.rs` header: composition hierarchy and plug-in
   surface.
