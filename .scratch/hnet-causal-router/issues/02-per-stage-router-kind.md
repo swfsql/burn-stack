@@ -1,6 +1,6 @@
 # 02: Per-stage router kind (Cosine and Predictor)
 
-Status: ready-for-agent
+Status: resolved
 
 Blocked by: `01-paired-routing-mode-and-kept-bs.md`
 

@@ -10,7 +10,7 @@
 //!
 //! ```text
 //!   x̂ˢ      = Eˢ(xˢ)                                encoder (a stack + RMSNorm)
-//!   pˢ, bˢ  = Router(x̂ˢ)                            Cosine or Predictor ([`RouterKind`]), bₜ = [pₜ > ½]
+//!   pˢ, bˢ  = Router(x̂ˢ)                            Cosine or Predictor, bₜ = [pₜ > ½]
 //!   xˢ⁺¹    = x̂ˢ[bˢ]                                chunk: gather the kept positions
 //!   ẑˢ⁺¹    = the inner H-Net on xˢ⁺¹               the next stage, or the main stack M
 //!   z̄ₖ      = Pₖ ẑₖ + (1 − Pₖ) z̄ₖ₋₁                 smoothing (EMA over the chunks)

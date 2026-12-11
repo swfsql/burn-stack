@@ -164,17 +164,19 @@ impl PredictorRouter {
 
     fn probs(&self, x_bsd: Tensor<3>) -> Tensor<2> {
         let [batch, sequence, _d_model] = x_bsd.dims();
-        let logits_bs = self.proj.forward(x_bsd).reshape([batch, sequence]);
-        let (logits_bs, dtype) = upcast(logits_bs);
-        downcast(sigmoid(logits_bs), dtype)
+        sigmoid_f32(self.proj.forward(x_bsd).reshape([batch, sequence]))
     }
 
     fn step_prob(&self, x_bd: Tensor<2>) -> Tensor<1> {
         let [batch, _d_model] = x_bd.dims();
-        let logits_b = self.proj.forward(x_bd).reshape([batch]);
-        let (logits_b, dtype) = upcast(logits_b);
-        downcast(sigmoid(logits_b), dtype)
+        sigmoid_f32(self.proj.forward(x_bd).reshape([batch]))
     }
+}
+
+/// Element-wise `sigmoid`, computed in f32 when the input is f16/bf16.
+fn sigmoid_f32<const D: usize>(logits: Tensor<D>) -> Tensor<D> {
+    let (logits, dtype) = upcast(logits);
+    downcast(sigmoid(logits), dtype)
 }
 
 /// The routing module of an H-Net stage: adjacent-position cosine distance or

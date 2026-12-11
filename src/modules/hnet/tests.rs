@@ -35,17 +35,23 @@ fn shape(n_stages: usize) -> HNetShape {
     shape_with_mode(n_stages, RoutingMode::Start)
 }
 
-/// Build an H-Net from `hnet_shape` with redrawn residual weights, so that
-/// tests cover the encoder-to-decoder residual path.
-fn init_net(hnet_shape: &HNetShape, widths: &[usize], main: usize, device: &Device) -> Net {
-    let blocks: Vec<_> = widths.iter().map(|&d| RefBlockConfig::new(d)).collect();
-    let mut net = hnet_shape.init(&blocks, &RefBlockConfig::new(main), device);
-    for stage in &mut net.stages {
+/// Redraw the dechunking residual weights on `stages` so tests cover the
+/// encoder-to-decoder residual path (zero at init).
+fn redraw_residuals(stages: &mut [HNetStage<RefBlock>]) {
+    for stage in stages {
         stage.residual_proj.weight = stage.residual_proj.weight.clone().map(|w| {
             Tensor::random(w.shape(), Distribution::Normal(0.0, 0.3), &w.device())
                 .set_require_grad(w.is_require_grad())
         });
     }
+}
+
+/// Build an H-Net from `hnet_shape` with redrawn residual weights, so that
+/// tests cover the encoder-to-decoder residual path.
+fn init_net(hnet_shape: &HNetShape, widths: &[usize], main: usize, device: &Device) -> Net {
+    let blocks: Vec<_> = widths.iter().map(|&d| RefBlockConfig::new(d)).collect();
+    let mut net = hnet_shape.init(&blocks, &RefBlockConfig::new(main), device);
+    redraw_residuals(&mut net.stages);
     net
 }
 
@@ -357,12 +363,64 @@ fn param_grads(module: &impl Module, grads: &Gradients) -> Vec<(String, Option<T
     collect.out
 }
 
-/// `cache_detach` on an `HNetCaches` keeps the values of each tensor of the
-/// cache and cuts its graph. Each tensor returns to the device of the cache. A
-/// plain tensor stays plain. An autodiff tensor gets the checkpointing strategy
-/// of the device.
-#[test]
-fn detach_keeps_the_values_and_the_device_of_the_cache() {
+/// Build a right-padding mask `[lens.len(), seq]` where each row `b` has
+/// `lens[b]` real positions followed by padding.
+fn right_pad(lens: &[usize], seq: usize, device: &Device) -> Tensor<2, Bool> {
+    let batch = lens.len();
+    let lens_b1 = Tensor::<1, Int>::from_data(
+        TensorData::new(lens.iter().map(|&l| l as i64).collect(), [batch]),
+        device,
+    )
+    .reshape([batch, 1]);
+    Tensor::<1, Int>::arange(0..seq as i64, device)
+        .reshape([1, seq])
+        .expand([batch, seq])
+        .greater_equal(lens_b1.expand([batch, seq]))
+}
+
+/// Check that each row in a right-padded batch matches that row run alone
+/// (outputs and caches). An empty row keeps `incoming` or the zero cache.
+fn assert_padded_rows_isolated(
+    net: &Net,
+    x: &Tensor<3>,
+    lens: &[usize],
+    incoming: Option<HNetCaches<RefBlock, RefBlock>>,
+    label: &str,
+) {
+    let [batch, seq, _d] = x.dims();
+    let device = x.device();
+    let pad = right_pad(lens, seq, &device);
+    let row = |c: HNetCaches<RefBlock, RefBlock>, b: usize| {
+        let idx = Tensor::<1, Int>::from_data([b as i64], &device);
+        cache::gather_rows(c, &idx)
+    };
+    let zero = net.zero_caches(batch, &device);
+    let (y, caches, _) = net.forward(x.clone(), incoming.clone(), ((), ()), Some(pad));
+    for (b, &len) in lens.iter().enumerate() {
+        let incoming_b = incoming.clone().map(|c| row(c, b));
+        if len == 0 {
+            let want_b = incoming_b.unwrap_or_else(|| row(zero.clone(), b));
+            let diff = cache_diff(row(caches.clone(), b), want_b);
+            assert!(diff < dtype_tol(TOL), "{label}, row {b}: cache diff = {diff}");
+            continue;
+        }
+        let x_b = x.clone().narrow(0, b, 1).narrow(1, 0, len);
+        let (y_b, c_b, _) = net.forward(x_b, incoming_b, ((), ()), None);
+        let y_real = y.clone().narrow(0, b, 1).narrow(1, 0, len);
+        assert!(max_rel_diff(y_real, y_b) < dtype_tol(TOL), "{label}, row {b}: outputs");
+        assert!(cache_diff(row(caches.clone(), b), c_b) < dtype_tol(TOL), "{label}, row {b}: caches");
+    }
+}
+
+/// Check `cache_detach` on `caches`: every tensor keeps its values, device
+/// autodiff flag and checkpointing strategy, drops its graph, and matches
+/// `expected_tensors` in count.
+fn assert_cache_detach(
+    caches: HNetCaches<RefBlock, RefBlock>,
+    expected_tensors: usize,
+    device: &Device,
+    label: &str,
+) {
     struct Check<'a> {
         device: &'a Device,
         visited: usize,
@@ -384,18 +442,29 @@ fn detach_keeps_the_values_and_the_device_of_the_cache() {
             detached
         }
     }
+    let mut check = Check { device, visited: 0, tracked_before: 0 };
+    let _ = cache_detach(caches.clone()).zip_tensors(caches, &mut check);
+    assert_eq!(check.visited, expected_tensors, "{label}: traversal tensor count");
+    assert_eq!(
+        check.tracked_before > 0,
+        device.is_autodiff(),
+        "{label}: tracked tensors before detach"
+    );
+}
+
+/// `cache_detach` on an `HNetCaches` keeps the values of each tensor of the
+/// cache and cuts its graph. Each tensor returns to the device of the cache. A
+/// plain tensor stays plain. An autodiff tensor gets the checkpointing strategy
+/// of the device.
+#[test]
+fn detach_keeps_the_values_and_the_device_of_the_cache() {
     for device in [test_device(), test_device().autodiff().gradient_checkpointing()] {
         let net = net(&[8], 12, &device);
         let (_, caches, _) = net.forward(randn([2, 5, 8], &device), None, ((), ()), None);
-        let mut check = Check { device: &device, visited: 0, tracked_before: 0 };
-        let _ = cache_detach(caches.clone()).zip_tensors(caches, &mut check);
         // Two layers in each stack, so two block caches each for the encoder,
         // the decoder and the main stack. The router holds two tensors, and
         // the stage holds the smoothed chunk.
-        assert_eq!(check.visited, 9, "the traversal visits each tensor of the cache");
-        // On the autodiff device, the forward builds a graph for the detach
-        // to cut.
-        assert_eq!(check.tracked_before > 0, device.is_autodiff(), "the tracked tensors before the detach");
+        assert_cache_detach(caches, 9, &device, "Cosine");
     }
 }
 
@@ -909,12 +978,7 @@ fn force_end_on_start_matches_prime_then_steps() {
             .with_n_start_embeddings(n_start)
             .with_force_end_on_start(true)
             .init(&blocks, &RefBlockConfig::new(10), &device);
-        for stage in &mut net.hnet.stages {
-            stage.residual_proj.weight = stage.residual_proj.weight.clone().map(|w| {
-                Tensor::random(w.shape(), Distribution::Normal(0.0, 0.3), &w.device())
-                    .set_require_grad(w.is_require_grad())
-            });
-        }
+        redraw_residuals(&mut net.hnet.stages);
         let ids = Tensor::<2, Int>::random([2, 7], Distribution::Uniform(0.0, 11.0), &device);
         let flags = Tensor::<2, Int>::zeros([2, 7], &device);
         let x = Tensor::stack::<3>(vec![ids, flags], 2);
@@ -1148,23 +1212,12 @@ fn predictor_reads_only_current_position() {
 /// detaches preserve values, devices and strategies.
 #[test]
 fn predictor_cache_traversal_holds_no_router_tensors() {
-    struct Count(usize);
-    impl TensorZip for Count {
-        fn zip<const D: usize>(&mut self, a: Tensor<D>, _b: Tensor<D>) -> Tensor<D> {
-            self.0 += 1;
-            a
-        }
-    }
     for device in [test_device(), test_device().autodiff().gradient_checkpointing()] {
         // 1-stage Predictor: 2 encoder + 0 router + 1 smooth + 2 decoder + 2 main = 7.
         let pred_net = mixed_net(&[(RoutingMode::End, RouterKind::Predictor)], &[8], 12, &device);
         let (_, caches, _) = pred_net.forward(randn([2, 5, 8], &device), None, ((), ()), None);
         assert!(matches!(caches.stages[0].router, RouterCache::Predictor));
-        let mut count = Count(0);
-        let detached = cache_detach(caches.clone());
-        let _ = detached.clone().zip_tensors(caches.clone(), &mut count);
-        assert_eq!(count.0, 7, "1-stage Predictor cache holds 7 tensors");
-        assert!(cache_diff(detached, caches) < dtype_tol(TOL));
+        assert_cache_detach(caches, 7, &device, "1-stage Predictor");
 
         // 2-stage mixed [Cosine, Predictor]: (2+2+1+2) + (2+0+1+2) + 2 = 14.
         let mix_net = mixed_net(
@@ -1176,11 +1229,7 @@ fn predictor_cache_traversal_holds_no_router_tensors() {
         let (_, caches, _) = mix_net.forward(randn([2, 5, 8], &device), None, ((), ()), None);
         assert!(matches!(caches.stages[0].router, RouterCache::Cosine { .. }));
         assert!(matches!(caches.stages[1].router, RouterCache::Predictor));
-        let mut count = Count(0);
-        let detached = cache_detach(caches.clone());
-        let _ = detached.clone().zip_tensors(caches.clone(), &mut count);
-        assert_eq!(count.0, 14, "mixed Cosine/Predictor cache holds 14 tensors");
-        assert!(cache_diff(detached, caches) < dtype_tol(TOL));
+        assert_cache_detach(caches, 14, &device, "mixed Cosine/Predictor");
     }
 }
 
@@ -1326,37 +1375,12 @@ fn predictor_and_mixed_padded_rows_match_each_row_alone() {
         ),
     ];
     let lens = [11usize, 4, 0];
-    let pad = Tensor::<1, Int>::arange(0..11, &device)
-        .reshape([1, 11])
-        .expand([3, 11])
-        .greater_equal(Tensor::<2, Int>::from_data([[11], [4], [0]], &device).expand([3, 11]));
-
-    let row = |c: HNetCaches<RefBlock, RefBlock>, b: usize| {
-        let idx = Tensor::<1, Int>::from_data([b as i64], &device);
-        cache::gather_rows(c, &idx)
-    };
     for (name, stages) in cases {
         let net = mixed_net(stages, &[8, 8], 12, &device);
         let x = randn([3, 11, 8], &device);
         let (_, warm, _) = net.forward(randn([3, 5, 8], &device), None, ((), ()), None);
-        let zero = net.zero_caches(3, &device);
-        for (label, incoming) in [("from a warm cache", Some(warm)), ("from no cache", None)] {
-            let (y, caches, _) = net.forward(x.clone(), incoming.clone(), ((), ()), Some(pad.clone()));
-            for (b, &len) in lens.iter().enumerate() {
-                let incoming_b = incoming.clone().map(|c| row(c, b));
-                if len == 0 {
-                    let want_b = incoming_b.unwrap_or_else(|| row(zero.clone(), b));
-                    let diff = cache_diff(row(caches.clone(), b), want_b);
-                    assert!(diff < dtype_tol(TOL), "{name}, {label}, row {b}: cache diff = {diff}");
-                    continue;
-                }
-                let x_b = x.clone().narrow(0, b, 1).narrow(1, 0, len);
-                let (y_b, c_b, _) = net.forward(x_b, incoming_b, ((), ()), None);
-                let y_real = y.clone().narrow(0, b, 1).narrow(1, 0, len);
-                assert!(max_rel_diff(y_real, y_b) < dtype_tol(TOL), "{name}, {label}, row {b}: outputs");
-                assert!(cache_diff(row(caches.clone(), b), c_b) < dtype_tol(TOL), "{name}, {label}, row {b}: caches");
-            }
-        }
+        assert_padded_rows_isolated(&net, &x, &lens, Some(warm), &format!("{name}, warm"));
+        assert_padded_rows_isolated(&net, &x, &lens, None, &format!("{name}, fresh"));
     }
 }
 
@@ -1390,10 +1414,7 @@ fn predictor_force_last_closes_the_last_real_position() {
 
     // Right-padded batch with lengths [7, 3, 1, 0].
     let x_pad = randn([4, 7, 8], &device);
-    let pad = Tensor::<1, Int>::arange(0..7, &device)
-        .reshape([1, 7])
-        .expand([4, 7])
-        .greater_equal(Tensor::<2, Int>::from_data([[7], [3], [1], [0]], &device).expand([4, 7]));
+    let pad = right_pad(&[7, 3, 1, 0], 7, &device);
     let (_, _, routing) = zero_pred.forward(x_pad, None, ((), ()), Some(pad));
     let mut want_kept = vec![false; 4 * 7];
     want_kept[6] = true;
@@ -1412,27 +1433,8 @@ fn predictor_force_last_closes_the_last_real_position() {
     }
     let mut active = init_net(&mixed_shape, &[8, 8], 12, &device);
     activate_predictors(&mut active.stages);
-    let iso_lens = [9usize, 4, 0];
     let x_iso = randn([3, 9, 8], &device);
-    let pad_iso = Tensor::<1, Int>::arange(0..9, &device)
-        .reshape([1, 9])
-        .expand([3, 9])
-        .greater_equal(Tensor::<2, Int>::from_data([[9], [4], [0]], &device).expand([3, 9]));
-    let (y_iso, c_iso, _) = active.forward(x_iso.clone(), None, ((), ()), Some(pad_iso));
-    let row = |c: HNetCaches<RefBlock, RefBlock>, b: usize| {
-        let idx = Tensor::<1, Int>::from_data([b as i64], &device);
-        cache::gather_rows(c, &idx)
-    };
-    let zero = active.zero_caches(3, &device);
-    for (b, &len) in iso_lens.iter().enumerate() {
-        if len == 0 {
-            assert!(cache_diff(row(c_iso.clone(), b), row(zero.clone(), b)) < dtype_tol(TOL));
-            continue;
-        }
-        let (y_b, c_b, _) = active.forward(x_iso.clone().narrow(0, b, 1).narrow(1, 0, len), None, ((), ()), None);
-        assert!(max_rel_diff(y_iso.clone().narrow(0, b, 1).narrow(1, 0, len), y_b) < dtype_tol(TOL));
-        assert!(cache_diff(row(c_iso.clone(), b), c_b) < dtype_tol(TOL));
-    }
+    assert_padded_rows_isolated(&active, &x_iso, &[9, 4, 0], None, "mixed force_last");
 }
 
 /// With a `Predictor` at stage 0, `force_end_on_start` forces `p = 1.0` on
@@ -1485,12 +1487,7 @@ fn predictor_force_end_on_start_matches_prime_then_steps() {
             .with_n_start_embeddings(n_start)
             .with_force_end_on_start(true)
             .init(&blocks, &RefBlockConfig::new(10), &device);
-        for stage in &mut net.hnet.stages {
-            stage.residual_proj.weight = stage.residual_proj.weight.clone().map(|w| {
-                Tensor::random(w.shape(), Distribution::Normal(0.0, 0.3), &w.device())
-                    .set_require_grad(w.is_require_grad())
-            });
-        }
+        redraw_residuals(&mut net.hnet.stages);
         activate_predictors(&mut net.hnet.stages);
 
         let ids = Tensor::<2, Int>::random([2, 7], Distribution::Uniform(0.0, 11.0), &device);
