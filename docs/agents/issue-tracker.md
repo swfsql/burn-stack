@@ -10,7 +10,8 @@ The issues and specs of this repo are markdown files in `.scratch/`.
   `.scratch/<feature-slug>/issues/<NN>-<slug>.md`. The numbers start at `01`.
   Do not put all the tickets in one file.
 - A `Status:` line near the top of each issue file records its triage state.
-  `triage-labels.md` gives the role strings.
+  `triage-labels.md` gives the role strings. When a ticket finishes review and
+  its commits land, set `Status: resolved`.
 - Every `ready-for-agent` ticket (from `/to-tickets` or `/triage`) includes the
   applicable sections of `../burn-mamba/docs/agents/agent-brief.md`.
 - Large third-party research clones live in `tmp/<feature-slug>/` with a

@@ -1,7 +1,8 @@
 # Coding standards
 
 Review standards for `burn-stack`. Mechanical checks (warnings, doc links, host
-paths, STE-100 lint and coverage) run in `scripts/check.sh`.
+paths, banned test patterns, STE-100 lint and coverage) run in
+`scripts/check.sh`.
 
 ## Code
 

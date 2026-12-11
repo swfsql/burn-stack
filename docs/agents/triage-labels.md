@@ -12,7 +12,7 @@ the `Status:` line of an issue file.
 | `ready-for-agent`          | `ready-for-agent`    | It is fully specified. An AFK agent can do it   |
 | `ready-for-human`          | `ready-for-human`    | A human must implement it                       |
 | `wontfix`                  | `wontfix`            | Nobody will work on it                          |
-| `resolved` (wayfinder)     | `resolved`           | It is complete, or its question has an answer   |
+| `resolved`                 | `resolved`           | It is complete, or its question has an answer   |
 
 When a skill names a role (for example, "apply the AFK-ready triage label"),
 use the label string of that role from this table.

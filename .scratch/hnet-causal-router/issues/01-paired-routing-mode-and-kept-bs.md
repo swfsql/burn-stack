@@ -1,6 +1,6 @@
 # 01: Paired routing mode, kept mask rename, learnable initial smooth and forced chunk ends
 
-Status: ready-for-agent
+Status: resolved
 
 Blocked by: None (can start immediately)
 
