@@ -41,3 +41,35 @@ start embedding in `End` mode, with exact parity between `forward_opened` and
   `ratio_loss` and Muon plan coverage.
 - [ ] Run `./scripts/check.sh` and record any mutation checks for tests that
   cannot fail first under `## Comments`.
+
+## Context
+
+This ticket is 1 of 4 in `burn-stack`, followed by `02`, `03` and `04`, then
+`../burn-mamba/.scratch/hnet-causal-router/issues/01-adopt-burn-stack-0-51-and-hnet-routing.md`.
+
+## Names that stay
+
+- Fixed-length scan wording in `src/block_contract.rs` ("chunk boundary" between
+  fixed scan chunks) stays unchanged. Rename only H-Net's `Routing::chunk_boundary_bs`
+  and H-Net docs, tests and `docs/source-terms.md` entries.
+
+## Constraints
+
+- Keep `HNetStage::residual_proj` bias and dtype unchanged so existing `Start`
+  checkpoints stay numerically identical.
+- Keep `Start` as the default `RoutingMode` and `false` as the default for
+  `learnable_init_smooth`, `force_last` and `force_end_on_start`.
+
+## References
+
+- Design and ADRs: `GLOSSARY.md`, `docs/adr/0014-hnet-routing-mode-pairs-edge-and-kept-position.md`,
+  `docs/source-terms.md`, `.scratch/hnet-causal-router/research.md` (§2, §5.1–5.4).
+- Module headers: `src/modules/hnet/mod.rs`, `routing.rs`, `chunk.rs`,
+  `smooth.rs`, `cache.rs`, `shape.rs`, `network.rs`.
+- Test seam (`docs/agents/testing.md`): `src/modules/hnet/tests.rs` over
+  `RefBlock`, using `test_device()` and `dtype_tol`.
+- Burn autodiff (`docs/burn/autodiff-semantics.md`): §9.1 (`Param<T>`,
+  `Param::from_tensor` for `init_smooth`) and §11 (Traps).
+- Verification commands: `cargo test --lib --features examples-common -- --test-threads=1`
+  and `./scripts/check.sh`.
+

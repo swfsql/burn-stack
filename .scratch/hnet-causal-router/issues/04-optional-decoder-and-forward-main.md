@@ -34,3 +34,30 @@ skipped at inference.
   under `ScaleKeptSte` and `SmoothDownsampled`.
 - [ ] Run `./scripts/check.sh` and record any mutation checks for tests that
   cannot fail first under `## Comments`.
+
+## Context
+
+Ticket 4 of 4 in `burn-stack`. Blocker `01` delivers `End` mode and
+`force_last`. Blocker `03` delivers the `Block`-bounded `HNet` impl block where
+`forward_main` belongs.
+
+## Constraints
+
+- Keep a convenience constructor on `HNetStageShape` for the common two-stack
+  (encoder plus decoder) stage so existing callers stay ergonomic.
+- Run `DownsampleGrad` on the downward path before the inner H-Net so every
+  stage in a multi-stage encoder-only H-Net receives router gradients.
+
+## References
+
+- Design: `.scratch/hnet-causal-router/research.md` (§4.4, §5.4) and `GLOSSARY.md`
+  (**Stage**).
+- Module headers: `src/modules/hnet/mod.rs`, `shape.rs`, `smooth.rs`, `cache.rs`.
+- Test seams (`docs/agents/testing.md`): `src/modules/hnet/tests.rs` and
+  `src/reference/tests/forward_only.rs` over `RefBlock`, using `test_device()`
+  and `dtype_tol`.
+- Burn autodiff (`docs/burn/autodiff-semantics.md`): §5.2 (Backward and
+  gradients), §9.1 (`Param<T>`) and §11 (Traps).
+- Verification commands: `cargo test --lib --features examples-common -- --test-threads=1`
+  and `./scripts/check.sh`.
+

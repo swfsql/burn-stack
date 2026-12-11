@@ -21,3 +21,20 @@ altering causal step contracts.
 - [ ] Check Muon plan fit for an H-Net built with bidirectional blocks.
 - [ ] Run `./scripts/check.sh` and record any mutation checks for tests that
   cannot fail first under `## Comments`.
+
+## Context
+
+Ticket 3 of 4 in `burn-stack`. Blocker `01` lands first to avoid merge churn in
+`src/modules/hnet/mod.rs`. Ticket `04` adds `HNet::forward_main` onto the
+relaxed `Block` impl block that this ticket creates.
+
+## References
+
+- ADRs: `docs/adr/0011-a-causal-block-is-a-block-with-a-step.md`,
+  `docs/adr/0012-a-bidirectional-stack-is-a-stack-of-blocks.md`,
+  `docs/adr/0015-non-local-2d-grouping-stays-separate-from-1d-hnet.md`.
+- Existing forward-only harness: `src/reference/tests/forward_only.rs` and
+  `src/reference/tests/muon.rs` (`docs/agents/testing.md`).
+- Verification commands: `cargo test --lib --features examples-common -- --test-threads=1`
+  and `./scripts/check.sh`.
+

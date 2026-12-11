@@ -29,3 +29,27 @@ leaves room for richer predictor variants later.
   `force_end_on_start` and Muon plan coverage.
 - [ ] Run `./scripts/check.sh` and record any mutation checks for tests that
   cannot fail first under `## Comments`.
+
+## Context
+
+Ticket 2 of 4 in `burn-stack`. Blocker `01` delivers `RoutingMode`, `kept_bs`,
+`learnable_init_smooth`, `force_last` and `force_end_on_start`.
+
+## Constraints
+
+- Keep `RouterKind::Cosine` as the default so existing configs load and run
+  unchanged.
+- Zero-initialize both weight and bias of `Predictor` (preserving `require_grad`
+  via `Param::map`) so initial probabilities equal 0.5.
+
+## References
+
+- Design: `.scratch/hnet-causal-router/research.md` (§2 R2, §5.4).
+- Module headers: `src/modules/hnet/routing.rs`, `cache.rs`, `shape.rs`, `mod.rs`.
+- Test seam (`docs/agents/testing.md`): `src/modules/hnet/tests.rs` over
+  `RefBlock`, using `test_device()` and `dtype_tol`.
+- Burn autodiff (`docs/burn/autodiff-semantics.md`): §9.1 (`Param::map` keeping
+  `require_grad`) and §11 (Traps).
+- Verification commands: `cargo test --lib --features examples-common -- --test-threads=1`
+  and `./scripts/check.sh`.
+
