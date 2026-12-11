@@ -29,8 +29,9 @@
 //!   their layout,
 //! - `muon.rs`: the Muon allowlist, the plans of the containers, the module
 //!   optimizer, the report, and the update of an untied projection,
-//! - `forward_only.rs`: a block with no step in the forward path of a stack
-//!   with a cut and of a latent network, and in the contracts on `Block`.
+//! - `forward_only.rs`: a block with no step in a cut stack, a latent
+//!   network, an H-Net and the contracts on `Block`. It also runs a
+//!   bidirectional H-Net.
 //!
 //! The helpers below and the imports of this file serve every file.
 

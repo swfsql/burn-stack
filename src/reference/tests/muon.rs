@@ -1,8 +1,9 @@
-//! The Muon plan: its allowlist, and the plan of each container (a network
-//! and a bidirectional stack). Also its module optimizer, its report, and the
-//! update of an untied projection.
+//! The Muon plan: its allowlist, and the plan of each container (a network,
+//! a bidirectional stack and a bidirectional H-Net). Also its module
+//! optimizer, its report, and the update of an untied projection.
 
 use super::*;
+use crate::modules::hnet::{HNetShape, HNetStageShape, RouterKind, RoutingMode};
 use crate::modules::{LatentNetwork, LatentShape, NetworkShape, VocabShape};
 use crate::optim::report::{FloatParam, float_params, selected};
 use crate::optim::{MuonPlan, ProjScope, ProjSpec, SubProjection, muon_config};
@@ -291,4 +292,97 @@ fn describe_reports_every_parameter() {
     assert_eq!(report.lines().count(), float_params(&model).len() + 1, "{report}");
     assert_eq!(report.matches("muon[value:6 scale:2*]").count(), 2, "{report}");
     assert!(report.contains("on muon:"), "{report}");
+}
+
+/// An H-Net built with bidirectional blocks scopes every block spec to both
+/// passes of each stack. It includes `CatLinear.weight` only on `CatLinear`
+/// merges. Routers, residuals, width pads and `init_smooth` stay on the
+/// fallback optimizer. `ModuleOptimizer` runs a training step over the plan.
+#[test]
+fn bidi_hnet_plan_fits_the_model() {
+    let device = test_device().autodiff();
+    let stage0 = HNetStageShape::new(NetworkShape::new(1), NetworkShape::new(1))
+        .with_routing_mode(RoutingMode::End)
+        .with_router_kind(RouterKind::Cosine)
+        .with_learnable_init_smooth(true)
+        .with_force_last(true);
+    let stage1 = HNetStageShape::new(NetworkShape::new(1), NetworkShape::new(1))
+        .with_routing_mode(RoutingMode::End)
+        .with_router_kind(RouterKind::Predictor)
+        .with_force_last(true);
+    let shape = HNetShape::new(vec![stage0, stage1], NetworkShape::new(1));
+    let stage_blocks = [
+        BidiBlockConfig::new(RefBlockConfig::new(D_MODEL), OutputMergeConfig::CatLinear),
+        BidiBlockConfig::new(RefBlockConfig::new(D_MODEL + 2), OutputMergeConfig::Mean),
+    ];
+    let main_block = BidiBlockConfig::new(RefBlockConfig::new(D_MODEL + 4), OutputMergeConfig::CatLinear);
+
+    let plan = shape.muon_plan(&stage_blocks, &main_block);
+    let model = shape.init(&stage_blocks, &main_block, &device);
+    let params = float_params(&model);
+    assert_plan_fits(&plan, &params);
+
+    let stacks = [
+        ("stages.0.encoder.", true),
+        ("stages.0.decoder.", true),
+        ("stages.1.encoder.", false),
+        ("stages.1.decoder.", false),
+        ("main.layers.", true),
+    ];
+    for (scope, has_cat_linear) in stacks {
+        let block_specs: Vec<_> = plan
+            .specs
+            .iter()
+            .filter(|s| s.scope == ProjScope::Block && s.within.iter().any(|w| w == scope))
+            .collect();
+        assert!(!block_specs.is_empty(), "scope `{scope}` has no block specs");
+        for spec in block_specs {
+            let hits = selected(spec, &params);
+            assert_eq!(hits.len(), 2, "spec `{}` under `{scope}` must select both passes", spec.path);
+            for pass in ["real_layers.0.block.straight.", "real_layers.0.block.reversed."] {
+                let prefix = format!("{scope}{pass}");
+                assert!(
+                    hits.iter().any(|p| p.path.starts_with(&prefix)),
+                    "spec `{}` misses inner block under `{prefix}`",
+                    spec.path,
+                );
+            }
+        }
+        let cat_specs: Vec<_> = plan
+            .specs
+            .iter()
+            .filter(|s| s.path == "CatLinear.weight" && s.within.iter().any(|w| w == scope))
+            .collect();
+        assert_eq!(cat_specs.len(), usize::from(has_cat_linear), "CatLinear spec count under `{scope}`");
+    }
+
+    let report = plan.describe(&model);
+    let line = |path: &str| {
+        report
+            .lines()
+            .find(|l| l.contains(path))
+            .unwrap_or_else(|| panic!("no line for `{path}` in\n{report}"))
+            .to_string()
+    };
+    assert!(line("stages.0.encoder.real_layers.0.block.merge.CatLinear.weight").ends_with("muon[all:8]"));
+    assert!(line("stages.0.encoder.real_layers.0.block.merge.CatLinear.bias").ends_with("fallback"));
+    assert!(line("main.layers.real_layers.0.block.merge.CatLinear.weight").ends_with("muon[all:12]"));
+    for fallback_path in [
+        "stages.0.router.Cosine.q_proj.weight",
+        "stages.0.router.Cosine.k_proj.weight",
+        "stages.0.init_smooth",
+        "stages.0.residual_proj.weight",
+        "stages.1.pad_dimension",
+        "stages.1.router.Predictor.proj.weight",
+        "stages.1.router.Predictor.proj.bias",
+        "stages.1.residual_proj.weight",
+        "main.pad_dimension",
+    ] {
+        assert!(line(fallback_path).ends_with("fallback"), "`{fallback_path}` must stay on fallback");
+    }
+
+    let mut optim = plan.build(&AdamWConfig::new().into(), &muon_config(1e-4));
+    let (y, _, _) = model.forward(randn3(1, 6, &device), None, ((), ()), None);
+    let grads = GradientsParams::from_grads(y.sum().backward(), &model);
+    let _model = optim.step(1e-3, model, grads);
 }

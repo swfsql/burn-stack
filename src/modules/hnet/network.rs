@@ -3,7 +3,7 @@
 
 use crate::modules::hnet::{HNet, HNetCaches, Routing, StepMode};
 use crate::modules::network::{apply_vocab_heads, embed_pairs};
-use crate::modules::CausalBlock;
+use crate::modules::{Block, CausalBlock};
 use burn::module::Param;
 use burn::nn::{Embedding, Linear};
 use burn::prelude::*;
@@ -47,7 +47,7 @@ pub struct HNetVocabNetwork<E: Module, M: Module> {
     pub force_end_on_start: bool,
 }
 
-impl<E: CausalBlock, M: CausalBlock> HNetVocabNetwork<E, M>
+impl<E: Block, M: Block> HNetVocabNetwork<E, M>
 where
     E::Options: Clone,
     M::Options: Clone,
@@ -107,6 +107,16 @@ where
         (self.heads(y), caches, routing)
     }
 
+    fn heads(&self, x: Tensor<3>) -> Tensor<3> {
+        apply_vocab_heads(&self.embedding, self.lm_head.as_ref(), &self.flag_head, x)
+    }
+}
+
+impl<E: CausalBlock, M: CausalBlock> HNetVocabNetwork<E, M>
+where
+    E::Options: Clone,
+    M::Options: Clone,
+{
     /// Single-token step: token pairs `[batch, 2]` → logits `[batch,
     /// padded_vocab + 1]`, the caches, and one [`Routing`] per stage. See
     /// [`HNet::step`].
@@ -140,9 +150,5 @@ where
         }
         let logits = self.heads(last?.unsqueeze_dim(1)).squeeze_dim(1);
         Some((logits, caches?))
-    }
-
-    fn heads(&self, x: Tensor<3>) -> Tensor<3> {
-        apply_vocab_heads(&self.embedding, self.lm_head.as_ref(), &self.flag_head, x)
     }
 }

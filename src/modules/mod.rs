@@ -98,8 +98,8 @@ pub use network::{
 /// Implement it once for each family (a selective SSM, a form of attention, a
 /// gated convolution, …). Then the forward of each container applies
 /// unchanged: layers, layer stacks, bidirectional blocks, latent/vocab
-/// networks, class markers, the gradient horizon, the Muon plan. The step,
-/// the prime, the packed rows and the H-Net also need [`CausalBlock`].
+/// networks, H-Nets, class markers, the gradient horizon and the Muon plan.
+/// The step, the prime and the packed rows also need [`CausalBlock`].
 ///
 /// `ModuleDisplay` is a supertrait, so that the generic containers are
 /// themselves `Module`s (the derive of Burn requires it of every module-typed
@@ -165,9 +165,8 @@ pub trait Block: Module + burn::module::ModuleDisplay {
 /// - a forward splits into windows through the cache,
 /// - a row can hold packed segments ([`Self::block_forward_packed`]).
 ///
-/// The step, the prime and the packed rows of each container need it. The
-/// H-Net needs it for each call: its router reads the previous token, and
-/// it decodes with the step. A family implements both traits (ADR-0011).
+/// The step, the prime and the packed rows of each container need it,
+/// including [`HNet::step`]. A family implements both traits (ADR-0011).
 pub trait CausalBlock: Block {
     /// The step: the recurrent call over one token of each row, for decode.
     fn block_step(&self, x: Tensor<2>, cache: Self::Cache) -> (Tensor<2>, Self::Cache);

@@ -55,8 +55,9 @@
 //! has its own [`BlockConfig`] (so its own width) and its own
 //! [`NetworkShape`] (virtual layers, MLP, residuals, …). See [`HNetShape`].
 //!
-//! Both blocks are causal blocks ([`CausalBlock`]), also for `forward`. The
-//! router reads the previous token, and `step` decodes.
+//! `forward` and `zero_caches` need only [`Block`], so a bidirectional block
+//! ([`BidiBlock`]) can run in a 1-D H-Net (ADR-0015). `step` needs
+//! [`CausalBlock`].
 //!
 //! ## Execution
 //!
@@ -105,7 +106,7 @@ pub use network::HNetVocabNetwork;
 pub use routing::{CosineRouter, PredictorRouter, Router, RouterCache, RouterKind, Routing, RoutingMode};
 pub use shape::{HNetShape, HNetStageShape, HNetVocabShape};
 
-use crate::modules::{CausalBlock, Layers, RmsNorm};
+use crate::modules::{Block, CausalBlock, Layers, RmsNorm};
 use burn::module::Param;
 use burn::nn::Linear;
 use burn::prelude::*;
@@ -272,7 +273,7 @@ impl<M: Module> HNetMain<M> {
     }
 }
 
-impl<M: CausalBlock> HNetMain<M>
+impl<M: Block> HNetMain<M>
 where
     M::Options: Clone,
 {
@@ -288,7 +289,12 @@ where
         let (y_bsd, caches) = self.layers.forward(x_bsd, caches, options, None, pad_bs);
         (narrow_last(self.norm.forward(y_bsd), d_in), caches)
     }
+}
 
+impl<M: CausalBlock> HNetMain<M>
+where
+    M::Options: Clone,
+{
     fn step(&self, x_bd: Tensor<2>, caches: Vec<M::Cache>) -> (Tensor<2>, Vec<M::Cache>) {
         let [_batch, d_in] = x_bd.dims();
         let x_bd = widen(x_bd, &self.pad_dimension);
@@ -308,7 +314,7 @@ impl<E: Module, M: Module> HNet<E, M> {
     }
 }
 
-impl<E: CausalBlock, M: CausalBlock> HNet<E, M>
+impl<E: Block, M: Block> HNet<E, M>
 where
     E::Options: Clone,
     M::Options: Clone,
@@ -350,36 +356,6 @@ where
         }
         let mut routing = Vec::with_capacity(self.stages.len());
         let (y, caches) = self.forward_from(0, x, caches, &options, pad, force_stage0_pos, &mut routing);
-        (y, caches, routing)
-    }
-
-    /// The step call, on one token of each row: `[batch, d₀]` → the same
-    /// shape. `mode` selects how the inner H-Net of each stage runs
-    /// ([`StepMode`]). Returns the output, the caches, and one [`Routing`] per
-    /// stage (each `[batch, 1]`).
-    pub fn step(
-        &self,
-        x: Tensor<2>,
-        caches: Option<HNetCaches<E, M>>,
-        mode: StepMode,
-    ) -> (Tensor<2>, HNetCaches<E, M>, Vec<Routing>) {
-        self.step_with_forced_stage0(x, caches, mode, false)
-    }
-
-    /// [`Self::step`] with an option to force `p = 1.0` at stage 0 on every
-    /// row.
-    pub(crate) fn step_with_forced_stage0(
-        &self,
-        x: Tensor<2>,
-        caches: Option<HNetCaches<E, M>>,
-        mode: StepMode,
-        force_stage0: bool,
-    ) -> (Tensor<2>, HNetCaches<E, M>, Vec<Routing>) {
-        let [batch, _d] = x.dims();
-        let caches = caches.unwrap_or_else(|| self.zero_caches(batch, &x.device()));
-        assert_eq!(caches.stages.len(), self.stages.len(), "one cache per stage");
-        let mut routing = Vec::with_capacity(self.stages.len());
-        let (y, caches) = self.step_from(0, x, caches, mode, force_stage0, &mut routing);
         (y, caches, routing)
     }
 
@@ -493,6 +469,42 @@ where
         let mut caches = rest;
         caches.stages.insert(0, HNetStageCache { encoder: enc, router, smooth_bd, decoder: dec });
         (y_bsd, caches)
+    }
+}
+
+impl<E: CausalBlock, M: CausalBlock> HNet<E, M>
+where
+    E::Options: Clone,
+    M::Options: Clone,
+{
+    /// The step call, on one token of each row: `[batch, d₀]` → the same
+    /// shape. `mode` selects how the inner H-Net of each stage runs
+    /// ([`StepMode`]). Returns the output, the caches, and one [`Routing`] per
+    /// stage (each `[batch, 1]`).
+    pub fn step(
+        &self,
+        x: Tensor<2>,
+        caches: Option<HNetCaches<E, M>>,
+        mode: StepMode,
+    ) -> (Tensor<2>, HNetCaches<E, M>, Vec<Routing>) {
+        self.step_with_forced_stage0(x, caches, mode, false)
+    }
+
+    /// [`Self::step`] with an option to force `p = 1.0` at stage 0 on every
+    /// row.
+    pub(crate) fn step_with_forced_stage0(
+        &self,
+        x: Tensor<2>,
+        caches: Option<HNetCaches<E, M>>,
+        mode: StepMode,
+        force_stage0: bool,
+    ) -> (Tensor<2>, HNetCaches<E, M>, Vec<Routing>) {
+        let [batch, _d] = x.dims();
+        let caches = caches.unwrap_or_else(|| self.zero_caches(batch, &x.device()));
+        assert_eq!(caches.stages.len(), self.stages.len(), "one cache per stage");
+        let mut routing = Vec::with_capacity(self.stages.len());
+        let (y, caches) = self.step_from(0, x, caches, mode, force_stage0, &mut routing);
+        (y, caches, routing)
     }
 
     /// [`Self::step`] from stage `s` inward. `caches` holds the stages from

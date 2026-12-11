@@ -20,8 +20,8 @@
 //!   this trait.
 //! - [`CausalBlock`](modules::CausalBlock): `block_step` (recurrent, for
 //!   decoding) and the packed rows. The output at a position reads only that
-//!   position and the positions before it. The step, the prime, the packed
-//!   rows and the H-Net need this trait.
+//!   position and the positions before it. The step, the prime and the
+//!   packed rows need this trait.
 //! - [`BlockConfig`](modules::BlockConfig): `d_model`, `init_block`, and the
 //!   Muon-eligible projections of the block.
 //!
