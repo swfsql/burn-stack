@@ -1,4 +1,4 @@
-# CLAUDE.md
+# AGENTS.md
 
 burn-stack holds the block-agnostic containers of [Burn](https://github.com/tracel-ai/burn/)
 models: layers, layer stacks, networks, caches and their training helpers. A
