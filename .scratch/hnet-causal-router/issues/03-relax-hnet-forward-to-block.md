@@ -1,6 +1,6 @@
 # 03: Relax HNet::forward to Block for bidirectional 1-D stacks
 
-Status: ready-for-agent
+Status: resolved
 
 Blocked by: `01-paired-routing-mode-and-kept-bs.md`
 

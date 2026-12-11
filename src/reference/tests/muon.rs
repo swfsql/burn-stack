@@ -178,6 +178,21 @@ fn muon_updates_an_untied_projection_one_copy_at_a_time() {
     assert!(diff > dtype_tol(TOL), "copies 0 and 1 differ by {diff} after the training step: they stay tied");
 }
 
+/// Panic unless `spec` selects both inner passes of a 1-layer bidirectional
+/// stack under `scope`.
+fn assert_bidi_passes_selected(spec: &ProjSpec, params: &[FloatParam], scope: &str) {
+    let hits = selected(spec, params);
+    assert_eq!(hits.len(), 2, "the spec `{}` selects one inner block for each pass", spec.path);
+    for pass in ["real_layers.0.block.straight.", "real_layers.0.block.reversed."] {
+        let prefix = format!("{scope}{pass}");
+        assert!(
+            hits.iter().any(|param| param.path.starts_with(&prefix)),
+            "the spec `{}` does not select the inner block under `{prefix}`",
+            spec.path,
+        );
+    }
+}
+
 /// A bidirectional block holds one inner block for each pass, under the
 /// `block.` of its layer. Each block spec of the plan selects each of the two
 /// inner blocks once. A bidirectional stack holds no I/O weight.
@@ -189,15 +204,7 @@ fn bidi_plan_fits_the_model() {
     let params = float_params(&shape.init(bidi_config(OutputMergeConfig::CatLinear), &device));
 
     for spec in plan.specs.iter().filter(|spec| spec.scope == ProjScope::Block) {
-        let hits = selected(spec, &params);
-        assert_eq!(hits.len(), 2, "the spec `{}` selects one inner block for each pass", spec.path);
-        for pass in ["real_layers.0.block.straight.", "real_layers.0.block.reversed."] {
-            assert!(
-                hits.iter().any(|param| param.path.starts_with(pass)),
-                "the spec `{}` does not select the inner block under `{pass}`",
-                spec.path,
-            );
-        }
+        assert_bidi_passes_selected(spec, &params, "");
     }
     assert_plan_fits(&plan, &params);
 }
@@ -337,16 +344,7 @@ fn bidi_hnet_plan_fits_the_model() {
             .collect();
         assert!(!block_specs.is_empty(), "scope `{scope}` has no block specs");
         for spec in block_specs {
-            let hits = selected(spec, &params);
-            assert_eq!(hits.len(), 2, "spec `{}` under `{scope}` must select both passes", spec.path);
-            for pass in ["real_layers.0.block.straight.", "real_layers.0.block.reversed."] {
-                let prefix = format!("{scope}{pass}");
-                assert!(
-                    hits.iter().any(|p| p.path.starts_with(&prefix)),
-                    "spec `{}` misses inner block under `{prefix}`",
-                    spec.path,
-                );
-            }
+            assert_bidi_passes_selected(spec, &params, scope);
         }
         let cat_specs: Vec<_> = plan
             .specs

@@ -1,7 +1,7 @@
-//! A block with no step: [`ForwardOnlyBlock`] implements [`Block`] and not
-//! [`CausalBlock`](crate::modules::CausalBlock). The forward path of the
-//! containers and the contracts on `Block` take it. So they need only
-//! `Block`.
+//! Blocks with no step: [`ForwardOnlyBlock`] and [`BidiBlock`] implement
+//! [`Block`] and not [`CausalBlock`](crate::modules::CausalBlock). The forward
+//! path of the containers and the contracts on `Block` take them, so they need
+//! only `Block`.
 
 use super::*;
 use crate::block_contract::{
@@ -224,6 +224,21 @@ fn assert_same_routing(want: &[Routing], got: &[Routing], label: &str) {
     }
 }
 
+/// Panic unless the outputs, final caches and routing of a forward-only H-Net
+/// run match those of [`RefBlock`].
+fn assert_same_hnet_run(
+    want: (Tensor<3>, HNetCaches<RefBlock, RefBlock>, Vec<Routing>),
+    got: (Tensor<3>, HNetCaches<ForwardOnlyBlock, ForwardOnlyBlock>, Vec<Routing>),
+    label: &str,
+) {
+    let tol = dtype_tol(ROUNDING_TOL);
+    let diff = max_rel_diff(got.0, want.0);
+    assert!(diff <= tol, "{label}: the outputs differ by {diff}. The tolerance is {tol}.");
+    let diff = cache_diff(as_ref_hnet_caches(got.1), want.1);
+    assert!(diff <= tol, "{label}: the final caches differ by {diff}. The tolerance is {tol}.");
+    assert_same_routing(&want.2, &got.2, label);
+}
+
 /// Panic unless the outputs and the final caches of a run of the blocks with
 /// only the forward match those of [`RefBlock`].
 fn assert_same_run(want: (Tensor<3>, Vec<RefCache>), got: (Tensor<3>, Vec<RefCache>), label: &str) {
@@ -313,13 +328,9 @@ fn an_hnet_runs_a_block_without_a_step() {
         let diff = cache_diff(as_ref_hnet_caches(zero_got.clone()), zero_want.clone());
         assert!(diff <= tol, "{mode:?}: zero caches differ by {diff}. The tolerance is {tol}.");
 
-        let (y_want, c_want, r_want) = reference.forward(x.clone(), Some(zero_want), ((), ()), Some(pad_bs.clone()));
-        let (y_got, c_got, r_got) = forward_only.forward(x.clone(), Some(zero_got), ((), ()), Some(pad_bs.clone()));
-        let diff = max_rel_diff(y_got, y_want);
-        assert!(diff <= tol, "{mode:?}: outputs differ by {diff}. The tolerance is {tol}.");
-        let diff = cache_diff(as_ref_hnet_caches(c_got), c_want);
-        assert!(diff <= tol, "{mode:?}: final caches differ by {diff}. The tolerance is {tol}.");
-        assert_same_routing(&r_want, &r_got, &format!("forward-only HNet {mode:?}"));
+        let want = reference.forward(x.clone(), Some(zero_want), ((), ()), Some(pad_bs.clone()));
+        let got = forward_only.forward(x.clone(), Some(zero_got), ((), ()), Some(pad_bs.clone()));
+        assert_same_hnet_run(want, got, &format!("forward-only HNet {mode:?}"));
 
         let vocab_shape = HNetVocabShape::new(hnet_shape, 11)
             .with_n_start_embeddings(2)
@@ -330,39 +341,29 @@ fn an_hnet_runs_a_block_without_a_step() {
         let flags = Tensor::<2, Int>::zeros([2, 7], &device);
         let tokens = Tensor::stack::<3>(vec![ids, flags], 2);
 
-        let (y_want, c_want, r_want) = v_ref.forward(tokens.clone(), None, ((), ()), Some(pad_bs.clone()));
-        let (y_got, c_got, r_got) = v_fwd.forward(tokens.clone(), None, ((), ()), Some(pad_bs.clone()));
-        assert!(max_rel_diff(y_got, y_want) <= tol, "{mode:?}: vocab forward outputs differ");
-        assert!(cache_diff(as_ref_hnet_caches(c_got), c_want) <= tol, "{mode:?}: vocab forward caches differ");
-        assert_same_routing(&r_want, &r_got, &format!("forward-only HNetVocab forward {mode:?}"));
+        let want = v_ref.forward(tokens.clone(), None, ((), ()), Some(pad_bs.clone()));
+        let got = v_fwd.forward(tokens.clone(), None, ((), ()), Some(pad_bs.clone()));
+        assert_same_hnet_run(want, got, &format!("forward-only HNetVocab forward {mode:?}"));
 
-        let (y_want, c_want, r_want) = v_ref.forward_opened(tokens.clone(), ((), ()), Some(pad_bs.clone()));
-        let (y_got, c_got, r_got) = v_fwd.forward_opened(tokens, ((), ()), Some(pad_bs.clone()));
-        assert!(max_rel_diff(y_got, y_want) <= tol, "{mode:?}: vocab forward_opened outputs differ");
-        assert!(cache_diff(as_ref_hnet_caches(c_got), c_want) <= tol, "{mode:?}: vocab forward_opened caches differ");
-        assert_same_routing(&r_want, &r_got, &format!("forward-only HNetVocab forward_opened {mode:?}"));
+        let want = v_ref.forward_opened(tokens.clone(), ((), ()), Some(pad_bs.clone()));
+        let got = v_fwd.forward_opened(tokens, ((), ()), Some(pad_bs.clone()));
+        assert_same_hnet_run(want, got, &format!("forward-only HNetVocab forward_opened {mode:?}"));
     }
+}
+
+/// Redraw a float parameter from `N(0, std²)` while preserving `require_grad`.
+fn redraw_normal<const D: usize>(param: Param<Tensor<D>>, std: f64) -> Param<Tensor<D>> {
+    param.map(|t| Tensor::random(t.shape(), Distribution::Normal(0.0, std), &t.device()).set_require_grad(t.is_require_grad()))
 }
 
 /// Redraw residual weights and activate any zero-init `Predictor` routers so
 /// tests exercise both the residual path and active chunking.
 fn activate_bidi_stages(stages: &mut [HNetStage<BidiBlock<RefBlock>>]) {
     for stage in stages {
-        stage.residual_proj.weight = stage.residual_proj.weight.clone().map(|w| {
-            Tensor::random(w.shape(), Distribution::Normal(0.0, 0.3), &w.device())
-                .set_require_grad(w.is_require_grad())
-        });
+        stage.residual_proj.weight = redraw_normal(stage.residual_proj.weight.clone(), 0.3);
         if let Router::Predictor(pred) = &mut stage.router {
-            pred.proj.weight = pred.proj.weight.clone().map(|w| {
-                Tensor::random(w.shape(), Distribution::Normal(0.0, 0.8), &w.device())
-                    .set_require_grad(w.is_require_grad())
-            });
-            pred.proj.bias = pred.proj.bias.clone().map(|b| {
-                b.map(|t| {
-                    Tensor::random(t.shape(), Distribution::Normal(0.0, 0.2), &t.device())
-                        .set_require_grad(t.is_require_grad())
-                })
-            });
+            pred.proj.weight = redraw_normal(pred.proj.weight.clone(), 0.8);
+            pred.proj.bias = pred.proj.bias.clone().map(|b| redraw_normal(b, 0.2));
         }
     }
 }
