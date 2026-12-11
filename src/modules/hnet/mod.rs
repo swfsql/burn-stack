@@ -20,10 +20,10 @@
 //!
 //! - In [`RoutingMode::Start`], a fresh row forces `p₀ = 1` at position 0.
 //!   In [`RoutingMode::End`], a fresh row forces no position 0. Positions
-//!   before the first chunk end read the initial smooth vector `z̄₀` (zeros, or
-//!   a learnable vector when `learnable_init_smooth` is true). Any open chunk
-//!   at the end of a sequence closes only when `force_last` is true in a finite
-//!   `forward`.
+//!   before the first chunk end read the initial smooth carry (`z̄₋₁`: zeros,
+//!   or a learnable vector when `learnable_init_smooth` is true). Any open
+//!   chunk at the end of a sequence closes only when `force_last` is true in a
+//!   finite `forward`.
 //!
 //! - `cₜ = pₜ` where `bₜ = 1`, else `1 − pₜ`: the confidence of the decision
 //!   at position `t`. `STE(c) = c + sg(1 − c)` is `1` in the forward pass,
@@ -219,14 +219,25 @@ fn confident(up_bsd: Tensor<3>, p_bs: Tensor<2>, b_bs: Tensor<2, Bool>, residual
     up_bsd * ste_bs.unsqueeze_dim(2) + residual_bsd
 }
 
+/// Column indices `[batch, sequence]` on `device`.
+fn cols_grid(batch: usize, sequence: usize, device: &Device) -> Tensor<2, Int> {
+    Tensor::<1, Int>::arange(0..sequence as i64, device)
+        .reshape([1, sequence])
+        .expand([batch, sequence])
+}
+
+/// Force `p = 1.0` at column `pos` of every row in `p_bs`.
+fn force_pos_col(p_bs: Tensor<2>, pos: usize) -> Tensor<2> {
+    let [batch, sequence] = p_bs.dims();
+    let mask = cols_grid(batch, sequence, &p_bs.device()).equal_elem(pos as i64);
+    p_bs.mask_fill(mask, 1.0)
+}
+
 /// Force `p = 1.0` at the last real (non-padded) position of each non-empty
 /// row of `p_bs`. An empty row (all positions padded) is untouched.
 fn force_last_real(p_bs: Tensor<2>, pad_bs: Option<&Tensor<2, Bool>>) -> Tensor<2> {
     let [batch, sequence] = p_bs.dims();
-    let device = p_bs.device();
-    let cols_bs = Tensor::<1, Int>::arange(0..sequence as i64, &device)
-        .reshape([1, sequence])
-        .expand([batch, sequence]);
+    let cols_bs = cols_grid(batch, sequence, &p_bs.device());
     let last_bs = match pad_bs {
         None => cols_bs.equal_elem((sequence - 1) as i64),
         Some(pad_bs) => {
@@ -441,12 +452,7 @@ where
         // Route. No absent position is kept.
         let mut p_bs = stage.router.probs(xh_bsd.clone(), &router, stage.routing_mode);
         if let Some(pos) = force_pos {
-            let [_batch, sequence] = p_bs.dims();
-            let force_bs = Tensor::<1, Int>::arange(0..sequence as i64, &device)
-                .reshape([1, sequence])
-                .equal_elem(pos as i64)
-                .expand([batch, sequence]);
-            p_bs = p_bs.mask_fill(force_bs, 1.0);
+            p_bs = force_pos_col(p_bs, pos);
         }
         if stage.force_last {
             p_bs = force_last_real(p_bs, pad_bs.as_ref());

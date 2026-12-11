@@ -13,8 +13,9 @@
 //! residual rescale counts the residual branches of every stack from the
 //! outermost encoder down to that stack, as the reference does. Stage `s`
 //! counts the encoders and decoders of stages `0..=s`. The main stack counts
-//! those and its own. The router (identity), the residual of the dechunking
-//! (zero) and the width vectors (zero) keep their own init.
+//! those and its own. The router (identity), the initial smooth vectors
+//! (zero), the residual of the dechunking (zero) and the width vectors (zero)
+//! keep their own init.
 
 use crate::modules::hnet::{HNet, HNetMain, HNetStage, HNetVocabNetwork, Router, RoutingMode};
 use crate::modules::network::padded_vocab;

@@ -535,8 +535,53 @@ fn end_mode_forward_equals_step_unrolled() {
     }
 }
 
+/// Compare parameter gradients of `module` across two backward passes. When
+/// `require_all` is true, every float parameter must carry a gradient in both.
+fn assert_param_grads_match(
+    module: &impl Module,
+    g_fwd: &Gradients,
+    g_step: &Gradients,
+    require_all: bool,
+    tag: &str,
+) {
+    let fwd = param_grads(module, g_fwd);
+    let step = param_grads(module, g_step);
+    for ((path, a), (_, b)) in fwd.into_iter().zip(step) {
+        if require_all {
+            let a = a.unwrap_or_else(|| panic!("{tag}: `{path}` gets no gradient from the forward"));
+            let b = b.unwrap_or_else(|| panic!("{tag}: `{path}` gets no gradient from the step"));
+            let diff = max_rel_diff(b, a);
+            assert!(diff < dtype_tol(1e-3), "{tag}: gradients of `{path}` differ by {diff}");
+        } else {
+            assert_eq!(a.is_some(), b.is_some(), "{tag}: `{path}` gradient presence differs");
+            if let (Some(a), Some(b)) = (a, b) {
+                let diff = max_rel_diff(b, a);
+                assert!(diff < dtype_tol(1e-3), "{tag}: gradients of `{path}` differ by {diff}");
+            }
+        }
+    }
+}
+
+/// Run `prime` followed by `step` over every position of `x` (`[batch, seq, 2]`).
+fn prime_then_step(
+    net: &HNetVocabNetwork<RefBlock, RefBlock>,
+    x: Tensor<3, Int>,
+    mode: StepMode,
+) -> (Tensor<3>, HNetCaches<RefBlock, RefBlock>) {
+    let [batch, sequence, _] = x.dims();
+    let (first, caches) = net.prime(batch, mode).expect("start embeddings present");
+    let mut caches = Some(caches);
+    let mut steps = vec![first.unsqueeze_dim(1)];
+    for t in 0..sequence {
+        let (l, c, _) = net.step(x.clone().narrow(1, t, 1).squeeze_dim(1), caches, mode);
+        caches = Some(c);
+        steps.push(l.unsqueeze_dim(1));
+    }
+    (Tensor::cat(steps, 1), caches.unwrap())
+}
+
 /// In `End` mode, `forward` and `step` unrolled produce the same gradients
-/// for every float parameter and for the input.
+/// for every float parameter and for the input, across both step modes.
 #[test]
 fn end_mode_forward_and_step_have_the_same_gradients() {
     let device = test_device().autodiff();
@@ -548,18 +593,15 @@ fn end_mode_forward_and_step_have_the_same_gradients() {
     let (y_fwd, _, routing) = net.forward(x.clone(), None, ((), ()), None);
     assert!(bools(routing[0].kept_bs.clone().narrow(1, 0, 1)).iter().all(|b| !b));
     let g_fwd = grads_of(y_fwd);
-    let (y_step, _, _) = step_unrolled(&net, x.clone(), None, StepMode::Masked);
-    let g_step = grads_of(y_step);
-
-    let fwd = param_grads(&net, &g_fwd);
-    let step = param_grads(&net, &g_step);
-    for ((path, a), (_, b)) in fwd.into_iter().zip(step) {
-        let a = a.unwrap_or_else(|| panic!("`{path}` gets no gradient from the forward"));
-        let b = b.unwrap_or_else(|| panic!("`{path}` gets no gradient from the step"));
-        let diff = max_rel_diff(b, a);
-        assert!(diff < dtype_tol(1e-3), "the gradients of `{path}` differ by {diff}");
+    for mode in [StepMode::Masked, StepMode::Gathered] {
+        let (y_step, _, _) = step_unrolled(&net, x.clone(), None, mode);
+        let g_step = grads_of(y_step);
+        assert_param_grads_match(&net, &g_fwd, &g_step, true, &format!("{mode:?}"));
+        assert!(
+            max_rel_diff(x.grad(&g_step).unwrap(), x.grad(&g_fwd).unwrap()) < dtype_tol(1e-3),
+            "{mode:?}: input grad"
+        );
     }
-    assert!(max_rel_diff(x.grad(&g_step).unwrap(), x.grad(&g_fwd).unwrap()) < dtype_tol(1e-3));
 }
 
 /// In `End` mode, a `forward` split into two windows through the cache equals
@@ -697,19 +739,13 @@ fn learnable_init_smooth_end_mode_matches_step_with_chunks() {
 
     let (y_fwd, c_fwd, _) = net.forward(x.clone(), None, ((), ()), None);
     let g_fwd = (y_fwd.clone() * w.clone()).sum().backward();
-    let (y_step, c_step, _) = step_unrolled(&net, x.clone(), None, StepMode::Masked);
-    let g_step = (y_step.clone() * w).sum().backward();
-
-    assert!(max_rel_diff(y_fwd, y_step) < dtype_tol(TOL));
-    assert!(cache_diff(c_fwd, c_step) < dtype_tol(TOL));
-    let fwd = param_grads(&net, &g_fwd);
-    let step = param_grads(&net, &g_step);
-    assert!(fwd.iter().any(|(path, _)| path.contains("init_smooth")));
-    for ((path, a), (_, b)) in fwd.into_iter().zip(step) {
-        let a = a.unwrap_or_else(|| panic!("`{path}` gets no gradient from the forward"));
-        let b = b.unwrap_or_else(|| panic!("`{path}` gets no gradient from the step"));
-        let diff = max_rel_diff(b, a);
-        assert!(diff < dtype_tol(1e-3), "the gradients of `{path}` differ by {diff}");
+    assert!(param_grads(&net, &g_fwd).iter().any(|(path, _)| path.contains("init_smooth")));
+    for mode in [StepMode::Masked, StepMode::Gathered] {
+        let (y_step, c_step, _) = step_unrolled(&net, x.clone(), None, mode);
+        let g_step = (y_step.clone() * w.clone()).sum().backward();
+        assert!(max_rel_diff(y_fwd.clone(), y_step) < dtype_tol(TOL), "{mode:?}: outputs");
+        assert!(cache_diff(c_fwd.clone(), c_step) < dtype_tol(TOL), "{mode:?}: caches");
+        assert_param_grads_match(&net, &g_fwd, &g_step, true, &format!("{mode:?}"));
     }
 }
 
@@ -742,7 +778,7 @@ fn force_last_closes_the_last_real_position_of_each_non_empty_row() {
     let (_, _, routing) = zero_q.forward(x, None, ((), ()), None);
     let last_only = [false, false, false, false, false, true];
     assert_eq!(bools(routing[0].kept_bs.clone()), last_only.repeat(2));
-    let probs0: Vec<f32> = routing[0].prob_bs.clone().into_data().iter::<f32>().collect();
+    let probs0: Vec<f32> = routing[0].prob_bs.clone().into_data().try_into_vec_as().unwrap();
     for (idx, p) in probs0.iter().enumerate() {
         let want = if idx % 6 == 5 { 1.0 } else { 0.5 };
         assert!((p - want).abs() < dtype_tol(1e-5), "unpadded idx {idx}: got {p}, want {want}");
@@ -762,7 +798,7 @@ fn force_last_closes_the_last_real_position_of_each_non_empty_row() {
     want_kept[7 + 2] = true; // row 1, len 3
     want_kept[14] = true; // row 2, len 1
     assert_eq!(bools(routing[0].kept_bs.clone()), want_kept);
-    let probs_pad: Vec<f32> = routing[0].prob_bs.clone().into_data().iter::<f32>().collect();
+    let probs_pad: Vec<f32> = routing[0].prob_bs.clone().into_data().try_into_vec_as().unwrap();
     for (idx, p) in probs_pad.iter().enumerate() {
         let want = if want_kept[idx] { 1.0 } else { 0.5 };
         assert!((p - want).abs() < dtype_tol(1e-5), "padded idx {idx}: got {p}, want {want}");
@@ -853,26 +889,19 @@ fn force_end_on_start_matches_prime_then_steps() {
     let (logits_fwd, c_fwd, routing) = zero_q.forward_opened(x.clone(), ((), ()), None);
     let want_kept = [false, false, true, false, false, false, false, false];
     assert_eq!(bools(routing[0].kept_bs.clone()), want_kept.repeat(2));
-    let probs: Vec<f32> = routing[0].prob_bs.clone().into_data().iter::<f32>().collect();
+    let probs: Vec<f32> = routing[0].prob_bs.clone().into_data().try_into_vec_as().unwrap();
     for (idx, p) in probs.iter().enumerate() {
         let want = if idx % 8 == 2 { 1.0 } else { 0.5 };
         assert!((p - want).abs() < dtype_tol(1e-5), "idx {idx}: got {p}, want {want}");
     }
     for mode in [StepMode::Masked, StepMode::Gathered] {
-        let (first, caches) = zero_q.prime(2, mode).expect("start embeddings present");
-        let mut caches = Some(caches);
-        let mut steps = vec![first.unsqueeze_dim(1)];
-        for t in 0..5 {
-            let (l, c, _) = zero_q.step(x.clone().narrow(1, t, 1).squeeze_dim(1), caches, mode);
-            caches = Some(c);
-            steps.push(l.unsqueeze_dim(1));
-        }
-        assert!(max_rel_diff(logits_fwd.clone().narrow(1, 2, 6), Tensor::cat(steps, 1)) < dtype_tol(TOL));
-        assert!(cache_diff(c_fwd.clone(), caches.unwrap()) < dtype_tol(TOL));
+        let (logits_step, caches) = prime_then_step(&zero_q, x.clone(), mode);
+        assert!(max_rel_diff(logits_fwd.clone().narrow(1, 2, 6), logits_step) < dtype_tol(TOL));
+        assert!(cache_diff(c_fwd.clone(), caches) < dtype_tol(TOL));
     }
 
     // Active router across 1-stage (n_start = 1) and 2-stage (n_start = 3):
-    // check outputs, caches and gradients.
+    // check outputs, caches and gradients across both step modes.
     for (n_stages, n_start) in [(1usize, 1usize), (2usize, 3usize)] {
         let blocks: Vec<_> = (0..n_stages).map(|_| RefBlockConfig::new(8)).collect();
         let mut net = HNetVocabShape::new(shape_with_mode(n_stages, RoutingMode::End), 11)
@@ -896,42 +925,22 @@ fn force_end_on_start_matches_prime_then_steps() {
         let g_fwd = (logits_fwd.clone().narrow(1, n_start - 1, 8) * w.clone()).sum().backward();
 
         for mode in [StepMode::Masked, StepMode::Gathered] {
-            let (first, caches) = net.prime(2, mode).expect("start embeddings present");
-            let mut caches = Some(caches);
-            let mut steps = vec![first.unsqueeze_dim(1)];
-            for t in 0..7 {
-                let (l, c, _) = net.step(x.clone().narrow(1, t, 1).squeeze_dim(1), caches, mode);
-                caches = Some(c);
-                steps.push(l.unsqueeze_dim(1));
-            }
-            let logits_step = Tensor::cat(steps, 1);
+            let tag = format!("stages={n_stages}, n_start={n_start}, {mode:?}");
+            let (logits_step, caches) = prime_then_step(&net, x.clone(), mode);
             assert!(
                 max_rel_diff(logits_fwd.clone().narrow(1, n_start - 1, 8), logits_step.clone())
                     < dtype_tol(TOL),
-                "stages={n_stages}, n_start={n_start}, {mode:?}: logits"
+                "{tag}: logits"
             );
-            assert!(
-                cache_diff(c_fwd.clone(), caches.unwrap()) < dtype_tol(TOL),
-                "stages={n_stages}, n_start={n_start}, {mode:?}: caches"
-            );
-            if mode == StepMode::Masked {
-                let g_step = (logits_step * w.clone()).sum().backward();
-                let fwd = param_grads(&net, &g_fwd);
-                let step = param_grads(&net, &g_step);
-                for ((path, a), (_, b)) in fwd.into_iter().zip(step) {
-                    assert_eq!(a.is_some(), b.is_some(), "{path}: gradient presence differs");
-                    if let (Some(a), Some(b)) = (a, b) {
-                        let diff = max_rel_diff(b, a);
-                        assert!(diff < dtype_tol(1e-3), "{path}: grad diff {diff}");
-                    }
-                }
-            }
+            assert!(cache_diff(c_fwd.clone(), caches) < dtype_tol(TOL), "{tag}: caches");
+            let g_step = (logits_step * w.clone()).sum().backward();
+            assert_param_grads_match(&net, &g_fwd, &g_step, false, &tag);
         }
     }
 }
 
-/// Default stage and vocab shapes preserve `Start` mode and keep all new
-/// routing flags off.
+/// Default stage and vocab shapes select `Start` mode and leave
+/// `learnable_init_smooth`, `force_last` and `force_end_on_start` off.
 #[test]
 fn shape_defaults_keep_start_mode_and_flags_off() {
     let stack = NetworkShape::new(2);
