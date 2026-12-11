@@ -1836,7 +1836,7 @@ fn forward_main_runs_single_and_multi_stage_decoderless_hnet() {
         activate_predictors(&mut net.stages);
 
         // Single-row windowed carry: two windows match one full `forward_main`.
-        let x1 = randn([1, 12, widths[0]], &device);
+        let x1 = randn([1, 32, widths[0]], &device);
         let (y_all, pad_all, c_all, r_all) = net.forward_main(x1.clone(), None, ((), ()), None);
         assert_eq!(y_all.dims()[2], main_d, "{name}: full main width");
         assert!(pad_all.is_none(), "{name}: single unpadded row has no inner padding");
@@ -1852,8 +1852,8 @@ fn forward_main_runs_single_and_multi_stage_decoderless_hnet() {
         assert!(max_rel_diff(y_all.clone(), y_z) < dtype_tol(TOL), "{name}: zero_caches outputs");
         assert!(cache_diff(c_all.clone(), c_z) < dtype_tol(TOL), "{name}: zero_caches final caches");
 
-        let (y_a, _, c_a, _) = net.forward_main(x1.clone().narrow(1, 0, 6), None, ((), ()), None);
-        let (y_b, _, c_b, _) = net.forward_main(x1.narrow(1, 6, 6), Some(c_a), ((), ()), None);
+        let (y_a, _, c_a, _) = net.forward_main(x1.clone().narrow(1, 0, 16), None, ((), ()), None);
+        let (y_b, _, c_b, _) = net.forward_main(x1.narrow(1, 16, 16), Some(c_a), ((), ()), None);
         let parts: Vec<Tensor<3>> = [y_a, y_b].into_iter().filter(|t| t.dims()[1] > 0).collect();
         let y_cat = Tensor::cat(parts, 1);
         assert!(max_rel_diff(y_all, y_cat) < dtype_tol(TOL), "{name}: windowed outputs");
@@ -1880,8 +1880,8 @@ fn forward_main_runs_on_full_hnet_and_skips_decoders() {
     let mut full = init_net(&hnet_shape, &[6, 8], 12, &device);
     activate_predictors(&mut full.stages);
 
-    let x = randn([3, 10, 6], &device);
-    let pad = right_pad(&[10, 5, 0], 10, &device);
+    let x = randn([3, 24, 6], &device);
+    let pad = right_pad(&[24, 12, 0], 24, &device);
     let zero = full.zero_caches(3, &device);
 
     let (y_main, pad_main, c_main, r_main) = full.forward_main(x.clone(), None, ((), ()), Some(pad.clone()));
@@ -1915,7 +1915,7 @@ fn forward_main_runs_on_full_hnet_and_skips_decoders() {
         stage.decoder_norm = None;
         stage.residual_proj = None;
     }
-    let (y_enc, _, _, _) = enc_only.forward_main(x, None, ((), ()), Some(right_pad(&[10, 5, 0], 10, &device)));
+    let (y_enc, _, _, _) = enc_only.forward_main(x, None, ((), ()), Some(right_pad(&[24, 12, 0], 24, &device)));
     assert!(max_rel_diff(y_main, y_enc) < dtype_tol(TOL));
 }
 
@@ -2038,7 +2038,7 @@ fn downsample_grad_none_sends_no_task_gradient_to_router() {
     let mut net = shape.init(&[RefBlockConfig::new(6), RefBlockConfig::new(8)], &RefBlockConfig::new(10), &device);
     activate_predictors(&mut net.stages);
 
-    let x = randn([2, 12, 6], &device);
+    let x = randn([2, 24, 6], &device);
     let (y_main, pad_main, _, _) = net.forward_main(x, None, ((), ()), None);
     let [b, k, d] = y_main.dims();
     assert!(k > 0, "expected active chunks");
@@ -2048,8 +2048,14 @@ fn downsample_grad_none_sends_no_task_gradient_to_router() {
     assert!(grad_max_abs(&net, &grads, "stages.0.router.Cosine.k_proj.weight").is_none());
     assert!(grad_max_abs(&net, &grads, "stages.1.router.Predictor.proj.weight").is_none());
     assert!(grad_max_abs(&net, &grads, "stages.1.router.Predictor.proj.bias").is_none());
-    assert!(grad_max_abs(&net, &grads, "stages.0.encoder.real_layers.0.block.in_proj.weight").unwrap() > 1e-6);
-    assert!(grad_max_abs(&net, &grads, "main.layers.real_layers.0.block.in_proj.weight").unwrap() > 1e-6);
+    assert!(
+        grad_max_abs(&net, &grads, "stages.0.encoder.real_layers.0.block.in_proj.weight").unwrap()
+            > dtype_tol(1e-6)
+    );
+    assert!(
+        grad_max_abs(&net, &grads, "main.layers.real_layers.0.block.in_proj.weight").unwrap()
+            > dtype_tol(1e-6)
+    );
 }
 
 /// `DownsampleGrad::ScaleKeptSte` keeps the same forward outputs and caches as
@@ -2070,7 +2076,7 @@ fn downsample_grad_scale_kept_ste_routes_task_gradients_to_every_stage_router() 
         stage.downsample_grad = DownsampleGrad::None;
     }
 
-    let x = randn([2, 12, 6], &device);
+    let x = randn([2, 24, 6], &device);
     let (y_ste, pad_ste, c_ste, _) = net.forward_main(x.clone(), None, ((), ()), None);
     let (y_plain, _, c_plain, _) = plain.forward_main(x, None, ((), ()), None);
     let [b, k, d] = y_ste.dims();
@@ -2122,7 +2128,7 @@ fn downsample_grad_smooth_downsampled_routes_task_gradients_and_carries_state() 
         stage.downsample_grad = DownsampleGrad::None;
     }
 
-    let x = randn([2, 12, 6], &device);
+    let x = randn([2, 24, 6], &device);
     let (y_sm, pad_sm, _, _) = net.forward_main(x.clone(), None, ((), ()), None);
     let (y_plain, _, _, _) = plain.forward_main(x.clone(), None, ((), ()), None);
     let [b, k, d] = y_sm.dims();
@@ -2166,10 +2172,11 @@ fn downsample_grad_smooth_downsampled_routes_task_gradients_and_carries_state() 
     }
 
     // Windowed cache carry matches a single `forward_main` (proves `smooth_bd` carry).
-    let x1 = randn([1, 12, 6], &device);
+    let x1 = randn([1, 32, 6], &device);
     let (y_all, _, c_all, _) = net.forward_main(x1.clone(), None, ((), ()), None);
-    let (y_a, _, c_a, _) = net.forward_main(x1.clone().narrow(1, 0, 6), None, ((), ()), None);
-    let (y_b, _, c_b, _) = net.forward_main(x1.narrow(1, 6, 6), Some(c_a), ((), ()), None);
+    let (y_a, _, c_a, _) = net.forward_main(x1.clone().narrow(1, 0, 16), None, ((), ()), None);
+    let (y_b, _, c_b, _) = net.forward_main(x1.narrow(1, 16, 16), Some(c_a), ((), ()), None);
+    assert!(y_all.dims()[1] > 0, "SmoothDownsampled windowed test needs active chunks");
     let parts: Vec<Tensor<3>> = [y_a, y_b].into_iter().filter(|t| t.dims()[1] > 0).collect();
     assert!(max_rel_diff(y_all, Tensor::cat(parts, 1)) < dtype_tol(TOL), "SmoothDownsampled windowed outputs");
     assert!(cache_diff(c_all, c_b) < dtype_tol(TOL), "SmoothDownsampled windowed caches");

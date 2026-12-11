@@ -1,6 +1,6 @@
 # 04: Optional stage decoder, HNet::forward_main and downsampler gradient path
 
-Status: ready-for-agent
+Status: resolved
 
 Blocked by: `01-paired-routing-mode-and-kept-bs.md`, `03-relax-hnet-forward-to-block.md`
 

@@ -342,6 +342,20 @@ where
     }
 }
 
+/// Outputs of the downward encode-and-route half of one stage in `forward`
+/// or `forward_main`.
+struct StageDownward<E: Block, M: Block> {
+    xh_bsd: Tensor<3>,
+    p_bs: Tensor<2>,
+    b_bs: Tensor<2, Bool>,
+    plan: chunk::ChunkPlan,
+    enc: Vec<E::Cache>,
+    router: RouterCache,
+    carry_bd: Tensor<2>,
+    dec: Option<Vec<E::Cache>>,
+    rest: Option<HNetCaches<E, M>>,
+}
+
 impl<E: Module, M: Module> HNet<E, M> {
     /// The width of the input (and of the output): that of stage 0, or that
     /// of the main stack when there is no stage.
@@ -354,7 +368,7 @@ impl<E: Module, M: Module> HNet<E, M> {
 
     /// Whether every stage has a decoder (always `true` when there are no
     /// stages).
-    pub fn has_decoders(&self) -> bool {
+    fn has_decoders(&self) -> bool {
         self.stages
             .iter()
             .all(|s| s.decoder.is_some() && s.decoder_norm.is_some() && s.residual_proj.is_some())
@@ -394,9 +408,10 @@ where
     /// Runs on both decoder-less H-Nets and full H-Nets (skipping every
     /// decoder). Returns the main-stack outputs at full `main.width()`, the
     /// optional right-padding mask, the updated caches, and one [`Routing`]
-    /// per stage. The padding mask is `None` when every row has length
-    /// `K_main`, including `K_main == 0`. When any stage keeps zero positions,
-    /// returns a zero-length tensor `[batch, 0, d_main]` with `pad = None`.
+    /// per stage. The padding mask passes `pad` through when there are no
+    /// stages, or is `None` when every row has length `K_main` (including
+    /// `K_main == 0`). When any stage keeps zero positions, returns a
+    /// zero-length tensor `[batch, 0, d_main]` with `pad = None`.
     pub fn forward_main(
         &self,
         x: Tensor<3>,
@@ -410,6 +425,62 @@ where
         let mut routing = Vec::with_capacity(self.stages.len());
         let (y, pad_main, caches) = self.forward_main_from(0, x, caches, &options, pad, &mut routing);
         (y, pad_main, caches, routing)
+    }
+
+    /// Run the encode, route and chunk-plan prelude shared by `forward_from`
+    /// and `forward_main_from` on `stage`.
+    fn encode_and_route(
+        &self,
+        stage: &HNetStage<E>,
+        x_bsd: Tensor<3>,
+        caches: Option<HNetCaches<E, M>>,
+        enc_options: E::Options,
+        pad_bs: Option<&Tensor<2, Bool>>,
+        force_pos: Option<usize>,
+        routing: &mut Vec<Routing>,
+    ) -> StageDownward<E, M> {
+        let [batch, _sequence, _d_in] = x_bsd.dims();
+        let device = x_bsd.device();
+        let d = stage.width();
+        let (head, rest) = match caches {
+            Some(mut c) => {
+                let head = c.stages.remove(0);
+                (Some(head), Some(c))
+            }
+            None => (None, None),
+        };
+        let (enc, router, carry_bd, dec) = match head {
+            Some(h) => (Some(h.encoder), h.router, h.smooth_bd, Some(h.decoder)),
+            None => (
+                None,
+                stage.router.zero_cache(batch, d, &device),
+                stage.initial_smooth(batch, &device),
+                None,
+            ),
+        };
+
+        // Encode.
+        let x_bsd = widen(x_bsd, &stage.pad_dimension);
+        let (xh_bsd, enc) = stage.encoder.forward(x_bsd, enc, enc_options, None, pad_bs.cloned());
+        let xh_bsd = stage.encoder_norm.forward(xh_bsd);
+
+        // Route. No absent position is kept.
+        let mut p_bs = stage.router.probs(xh_bsd.clone(), &router, stage.routing_mode);
+        if let Some(pos) = force_pos {
+            p_bs = force_pos_col(p_bs, pos);
+        }
+        if stage.force_last {
+            p_bs = force_last_real(p_bs, pad_bs);
+        }
+        let b_bs = p_bs.clone().greater_elem(0.5);
+        let b_bs = match pad_bs {
+            Some(pad_bs) => b_bs.bool_and(pad_bs.clone().bool_not()),
+            None => b_bs,
+        };
+        routing.push(Routing { prob_bs: p_bs.clone(), kept_bs: b_bs.clone(), pad_bs: pad_bs.cloned() });
+        let router = router.after_positions(xh_bsd.clone(), pad_bs);
+        let plan = chunk::plan(b_bs.clone(), self.chunk_multiple);
+        StageDownward { xh_bsd, p_bs, b_bs, plan, enc, router, carry_bd, dec, rest }
     }
 
     /// [`Self::forward_main`] from stage `s` inward. `caches` holds the stages
@@ -432,84 +503,56 @@ where
         let device = x_bsd.device();
         let dtype = x_bsd.dtype();
         let d = stage.width();
-        let (head, rest) = match caches {
-            Some(mut c) => {
-                let head = c.stages.remove(0);
-                (Some(head), Some(c))
-            }
-            None => (None, None),
-        };
-        let (enc, router, carry_bd, dec) = match head {
-            Some(h) => (Some(h.encoder), h.router, h.smooth_bd, h.decoder),
-            None => (
-                None,
-                stage.router.zero_cache(batch, d, &device),
-                stage.initial_smooth(batch, &device),
-                stage
-                    .decoder
-                    .as_ref()
-                    .map_or_else(Vec::new, |dec| dec.zero_caches(batch, &device)),
-            ),
-        };
+        let down =
+            self.encode_and_route(stage, x_bsd, caches, options.0.clone(), pad_bs.as_ref(), None, routing);
+        let dec = down.dec.unwrap_or_else(|| {
+            stage
+                .decoder
+                .as_ref()
+                .map_or_else(Vec::new, |dec| dec.zero_caches(batch, &device))
+        });
 
-        // Encode.
-        let x_bsd = widen(x_bsd, &stage.pad_dimension);
-        let (xh_bsd, enc) = stage.encoder.forward(x_bsd, enc, options.0.clone(), None, pad_bs.clone());
-        let xh_bsd = stage.encoder_norm.forward(xh_bsd);
-
-        // Route. No absent position is kept.
-        let mut p_bs = stage.router.probs(xh_bsd.clone(), &router, stage.routing_mode);
-        if stage.force_last {
-            p_bs = force_last_real(p_bs, pad_bs.as_ref());
-        }
-        let b_bs = p_bs.clone().greater_elem(0.5);
-        let b_bs = match &pad_bs {
-            Some(pad_bs) => b_bs.bool_and(pad_bs.clone().bool_not()),
-            None => b_bs,
-        };
-        routing.push(Routing { prob_bs: p_bs.clone(), kept_bs: b_bs.clone(), pad_bs: pad_bs.clone() });
-        let router = router.after_positions(xh_bsd.clone(), pad_bs.as_ref());
-
-        // Chunk and run the inner H-Net.
-        let plan = chunk::plan(b_bs, self.chunk_multiple);
-        let (y_main, pad_main, smooth_bd, mut rest) = if plan.len == 0 {
+        let (y_main, pad_main, smooth_bd, mut rest) = if down.plan.len == 0 {
             // No position is kept, so the inner H-Net does not run.
-            let rest = rest.unwrap_or_else(|| self.zero_caches_from(s + 1, batch, &device));
+            let rest = down.rest.unwrap_or_else(|| self.zero_caches_from(s + 1, batch, &device));
             routing.extend((s + 1..self.stages.len()).map(|_| Routing::absent(batch, &device)));
             let empty = Tensor::zeros([batch, 0, self.main.width()], (&device, dtype));
-            (empty, None, carry_bd, rest)
+            (empty, None, down.carry_bd, rest)
         } else {
-            let x_inner_bkd = chunk::gather_positions(xh_bsd, plan.src_bk.clone());
+            let x_inner_bkd = chunk::gather_positions(down.xh_bsd, down.plan.src_bk.clone());
             let (x_inner_bkd, smooth_bd) = match stage.downsample_grad {
-                DownsampleGrad::None => (x_inner_bkd, carry_bd),
+                DownsampleGrad::None => (x_inner_bkd, down.carry_bd),
                 DownsampleGrad::ScaleKeptSte => {
-                    let p_bk = p_bs.gather(1, plan.src_bk);
-                    let p_bk = match &plan.pad_bk {
+                    let p_bk = down.p_bs.gather(1, down.plan.src_bk);
+                    let p_bk = match &down.plan.pad_bk {
                         Some(pad_bk) => p_bk.mask_fill(pad_bk.clone(), 0.0),
                         None => p_bk,
                     };
                     let ste_bk = (p_bk.clone() - p_bk.detach()) + 1.0;
-                    (x_inner_bkd * ste_bk.unsqueeze_dim(2), carry_bd)
+                    (x_inner_bkd * ste_bk.unsqueeze_dim(2), down.carry_bd)
                 }
                 DownsampleGrad::SmoothDownsampled => {
-                    let p_bk = p_bs.gather(1, plan.src_bk);
+                    let p_bk = down.p_bs.gather(1, down.plan.src_bk);
                     let zbar_bkd = smooth(
                         x_inner_bkd,
                         p_bk,
-                        plan.pad_bk.clone(),
-                        carry_bd,
+                        down.plan.pad_bk.clone(),
+                        down.carry_bd,
                         self.smooth_scan_block,
                     );
-                    let smooth_bd = zbar_bkd.clone().narrow(1, plan.len - 1, 1).reshape([batch, d]);
+                    let smooth_bd = zbar_bkd.clone().narrow(1, down.plan.len - 1, 1).reshape([batch, d]);
                     (zbar_bkd, smooth_bd)
                 }
             };
             let (y_main, pad_main, rest) =
-                self.forward_main_from(s + 1, x_inner_bkd, rest, options, plan.pad_bk, routing);
+                self.forward_main_from(s + 1, x_inner_bkd, down.rest, options, down.plan.pad_bk, routing);
             (y_main, pad_main, smooth_bd, rest)
         };
 
-        rest.stages.insert(0, HNetStageCache { encoder: enc, router, smooth_bd, decoder: dec });
+        rest.stages.insert(
+            0,
+            HNetStageCache { encoder: down.enc, router: down.router, smooth_bd, decoder: dec },
+        );
         (y_main, pad_main, rest)
     }
 
@@ -581,75 +624,62 @@ where
         let [batch, _sequence, d_in] = x_bsd.dims();
         let device = x_bsd.device();
         let d = stage.width();
-        let (head, rest) = match caches {
-            Some(mut c) => {
-                let head = c.stages.remove(0);
-                (Some(head), Some(c))
-            }
-            None => (None, None),
-        };
-        let (enc, router, carry_bd, dec) = match head {
-            Some(h) => (Some(h.encoder), h.router, h.smooth_bd, Some(h.decoder)),
-            None => (
-                None,
-                stage.router.zero_cache(batch, d, &device),
-                stage.initial_smooth(batch, &device),
-                None,
-            ),
-        };
-
-        // Encode.
-        let x_bsd = widen(x_bsd, &stage.pad_dimension);
-        let (xh_bsd, enc) = stage.encoder.forward(x_bsd, enc, options.0.clone(), None, pad_bs.clone());
-        let xh_bsd = stage.encoder_norm.forward(xh_bsd);
+        let down = self.encode_and_route(
+            stage,
+            x_bsd,
+            caches,
+            options.0.clone(),
+            pad_bs.as_ref(),
+            force_pos,
+            routing,
+        );
         let residual_proj = stage.residual_proj.as_ref().expect("decoder stage has residual_proj");
-        let residual_bsd = residual_proj.forward(xh_bsd.clone());
-
-        // Route. No absent position is kept.
-        let mut p_bs = stage.router.probs(xh_bsd.clone(), &router, stage.routing_mode);
-        if let Some(pos) = force_pos {
-            p_bs = force_pos_col(p_bs, pos);
-        }
-        if stage.force_last {
-            p_bs = force_last_real(p_bs, pad_bs.as_ref());
-        }
-        let b_bs = p_bs.clone().greater_elem(0.5);
-        let b_bs = match &pad_bs {
-            Some(pad_bs) => b_bs.bool_and(pad_bs.clone().bool_not()),
-            None => b_bs,
-        };
-        routing.push(Routing { prob_bs: p_bs.clone(), kept_bs: b_bs.clone(), pad_bs: pad_bs.clone() });
-        let router = router.after_positions(xh_bsd.clone(), pad_bs.as_ref());
+        let residual_bsd = residual_proj.forward(down.xh_bsd.clone());
 
         // Chunk, run the inner H-Net, and smooth. `z_all` is `[carry, z̄…]`.
-        let plan = chunk::plan(b_bs.clone(), self.chunk_multiple);
-        let (z_all_bkd, rest) = if plan.len == 0 {
+        let (z_all_bkd, rest) = if down.plan.len == 0 {
             // No position is kept, so the inner H-Net does not run.
-            let rest = rest.unwrap_or_else(|| self.zero_caches_from(s + 1, batch, &device));
+            let rest = down.rest.unwrap_or_else(|| self.zero_caches_from(s + 1, batch, &device));
             routing.extend((s + 1..self.stages.len()).map(|_| Routing::absent(batch, &device)));
-            (carry_bd.unsqueeze_dim(1), rest)
+            (down.carry_bd.unsqueeze_dim(1), rest)
         } else {
-            let x_inner_bkd = chunk::gather_positions(xh_bsd, plan.src_bk.clone());
-            let (z_inner_bkd, rest) =
-                self.forward_from(s + 1, x_inner_bkd, rest, options, plan.pad_bk.clone(), None, routing);
-            let p_bk = p_bs.clone().gather(1, plan.src_bk.clone());
-            let zbar_bkd = smooth(z_inner_bkd, p_bk, plan.pad_bk.clone(), carry_bd.clone(), self.smooth_scan_block);
-            (Tensor::cat(vec![carry_bd.unsqueeze_dim(1), zbar_bkd], 1), rest)
+            let x_inner_bkd = chunk::gather_positions(down.xh_bsd, down.plan.src_bk.clone());
+            let (z_inner_bkd, rest) = self.forward_from(
+                s + 1,
+                x_inner_bkd,
+                down.rest,
+                options,
+                down.plan.pad_bk.clone(),
+                None,
+                routing,
+            );
+            let p_bk = down.p_bs.clone().gather(1, down.plan.src_bk.clone());
+            let zbar_bkd = smooth(
+                z_inner_bkd,
+                p_bk,
+                down.plan.pad_bk.clone(),
+                down.carry_bd.clone(),
+                self.smooth_scan_block,
+            );
+            (Tensor::cat(vec![down.carry_bd.unsqueeze_dim(1), zbar_bkd], 1), rest)
         };
         // The inner padding holds the state. So the last column is the last
         // real chunk of each row, or the carry for a row with none.
-        let smooth_bd = z_all_bkd.clone().narrow(1, plan.len, 1).reshape([batch, d]);
-        let up_bsd = chunk::upsample(z_all_bkd, plan.upto_bs);
+        let smooth_bd = z_all_bkd.clone().narrow(1, down.plan.len, 1).reshape([batch, d]);
+        let up_bsd = chunk::upsample(z_all_bkd, down.plan.upto_bs);
 
         // Dechunk, then decode.
-        let z_bsd = confident(up_bsd, p_bs, b_bs, residual_bsd);
+        let z_bsd = confident(up_bsd, down.p_bs, down.b_bs, residual_bsd);
         let decoder = stage.decoder.as_ref().expect("decoder stage has decoder");
         let decoder_norm = stage.decoder_norm.as_ref().expect("decoder stage has decoder_norm");
-        let (y_bsd, dec) = decoder.forward(z_bsd, dec, options.0.clone(), None, pad_bs);
+        let (y_bsd, dec) = decoder.forward(z_bsd, down.dec, options.0.clone(), None, pad_bs);
         let y_bsd = narrow_last(decoder_norm.forward(y_bsd), d_in);
 
         let mut caches = rest;
-        caches.stages.insert(0, HNetStageCache { encoder: enc, router, smooth_bd, decoder: dec });
+        caches.stages.insert(
+            0,
+            HNetStageCache { encoder: down.enc, router: down.router, smooth_bd, decoder: dec },
+        );
         (y_bsd, caches)
     }
 }

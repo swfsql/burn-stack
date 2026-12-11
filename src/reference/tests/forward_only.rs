@@ -660,7 +660,7 @@ fn a_decoderless_hnet_runs_bidirectional_blocks_through_forward_main() {
             let diff = cache_diff(row_cache(c_pad.clone(), b), c_b);
             assert!(diff < dtype_tol(TOL), "{grad:?}: row {b} caches differ by {diff}");
         }
-        assert!(r_pad[0].kept_bs.clone().int().into_data().try_into_vec_as::<i64>().unwrap()[8] != 0);
+        assert!(bools(r_pad[0].kept_bs.clone())[8]);
 
         // Task loss alone differentiates every float parameter, with non-zero
         // gradients on every stage router and learnable `init_smooth`.

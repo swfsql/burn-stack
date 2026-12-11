@@ -301,6 +301,28 @@ fn describe_reports_every_parameter() {
     assert!(report.contains("on muon:"), "{report}");
 }
 
+/// Assert every bidirectional stack in `stacks` has two-pass block specs and
+/// the expected `CatLinear.weight` spec count in `plan`.
+fn assert_bidi_hnet_stack_specs(plan: &MuonPlan, params: &[FloatParam], stacks: &[(&str, bool)]) {
+    for &(scope, has_cat_linear) in stacks {
+        let block_specs: Vec<_> = plan
+            .specs
+            .iter()
+            .filter(|s| s.scope == ProjScope::Block && s.within.iter().any(|w| w == scope))
+            .collect();
+        assert!(!block_specs.is_empty(), "scope `{scope}` has no block specs");
+        for spec in block_specs {
+            assert_bidi_passes_selected(spec, params, scope);
+        }
+        let cat_specs: Vec<_> = plan
+            .specs
+            .iter()
+            .filter(|s| s.path == "CatLinear.weight" && s.within.iter().any(|w| w == scope))
+            .collect();
+        assert_eq!(cat_specs.len(), usize::from(has_cat_linear), "CatLinear spec count under `{scope}`");
+    }
+}
+
 /// An H-Net built with bidirectional blocks scopes every block spec to both
 /// passes of each stack. It includes `CatLinear.weight` only on `CatLinear`
 /// merges. Routers, residuals, width pads and `init_smooth` stay on the
@@ -329,30 +351,17 @@ fn bidi_hnet_plan_fits_the_model() {
     let params = float_params(&model);
     assert_plan_fits(&plan, &params);
 
-    let stacks = [
-        ("stages.0.encoder.", true),
-        ("stages.0.decoder.", true),
-        ("stages.1.encoder.", false),
-        ("stages.1.decoder.", false),
-        ("main.layers.", true),
-    ];
-    for (scope, has_cat_linear) in stacks {
-        let block_specs: Vec<_> = plan
-            .specs
-            .iter()
-            .filter(|s| s.scope == ProjScope::Block && s.within.iter().any(|w| w == scope))
-            .collect();
-        assert!(!block_specs.is_empty(), "scope `{scope}` has no block specs");
-        for spec in block_specs {
-            assert_bidi_passes_selected(spec, &params, scope);
-        }
-        let cat_specs: Vec<_> = plan
-            .specs
-            .iter()
-            .filter(|s| s.path == "CatLinear.weight" && s.within.iter().any(|w| w == scope))
-            .collect();
-        assert_eq!(cat_specs.len(), usize::from(has_cat_linear), "CatLinear spec count under `{scope}`");
-    }
+    assert_bidi_hnet_stack_specs(
+        &plan,
+        &params,
+        &[
+            ("stages.0.encoder.", true),
+            ("stages.0.decoder.", true),
+            ("stages.1.encoder.", false),
+            ("stages.1.decoder.", false),
+            ("main.layers.", true),
+        ],
+    );
 
     let report = plan.describe(&model);
     let line = |path: &str| {
@@ -387,8 +396,8 @@ fn bidi_hnet_plan_fits_the_model() {
 
 /// A decoder-less bidirectional H-Net omits every absent decoder from its
 /// Muon plan and scopes encoder and main weights cleanly. It keeps routers
-/// and `init_smooth` on the fallback optimizer and runs a `ModuleOptimizer`
-/// step through `forward_main`.
+/// and `init_smooth` on the fallback optimizer and runs a training step
+/// through `forward_main`.
 #[test]
 fn decoderless_bidi_hnet_plan_fits_the_model() {
     let device = test_device().autodiff();
@@ -423,28 +432,15 @@ fn decoderless_bidi_hnet_plan_fits_the_model() {
         );
     }
 
-    let stacks = [
-        ("stages.0.encoder.", true),
-        ("stages.1.encoder.", false),
-        ("main.layers.", true),
-    ];
-    for (scope, has_cat_linear) in stacks {
-        let block_specs: Vec<_> = plan
-            .specs
-            .iter()
-            .filter(|s| s.scope == ProjScope::Block && s.within.iter().any(|w| w == scope))
-            .collect();
-        assert!(!block_specs.is_empty(), "scope `{scope}` has no block specs");
-        for spec in block_specs {
-            assert_bidi_passes_selected(spec, &params, scope);
-        }
-        let cat_specs: Vec<_> = plan
-            .specs
-            .iter()
-            .filter(|s| s.path == "CatLinear.weight" && s.within.iter().any(|w| w == scope))
-            .collect();
-        assert_eq!(cat_specs.len(), usize::from(has_cat_linear), "CatLinear spec count under `{scope}`");
-    }
+    assert_bidi_hnet_stack_specs(
+        &plan,
+        &params,
+        &[
+            ("stages.0.encoder.", true),
+            ("stages.1.encoder.", false),
+            ("main.layers.", true),
+        ],
+    );
 
     let report = plan.describe(&model);
     assert!(!report.contains(".decoder."), "unexpected decoder path in:\n{report}");
