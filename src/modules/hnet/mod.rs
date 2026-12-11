@@ -23,7 +23,18 @@
 //!   before the first chunk end read the initial smooth carry (`z̄₋₁`: zeros,
 //!   or a learnable vector when `learnable_init_smooth` is true). Any open
 //!   chunk at the end of a sequence closes only when `force_last` is true in a
-//!   finite `forward`.
+//!   finite `forward` or `forward_main`.
+//! - Stages can omit decoders (all stages must match). A decoder-less H-Net
+//!   runs [`HNet::forward_main`], which returns the main-stack sequence at
+//!   full `main.width()` and its optional right-padding mask.
+//!   [`HNet::forward_main`] also runs on a full H-Net and skips its decoders.
+//!   On a decoder-less stage, [`DownsampleGrad`] routes task gradients to the
+//!   router on the downward path before the inner H-Net:
+//!   - [`DownsampleGrad::None`]: pass `xˢ⁺¹` unchanged.
+//!   - [`DownsampleGrad::ScaleKeptSte`]: multiply `xˢ⁺¹` by `STE(Pₖ)`.
+//!   - [`DownsampleGrad::SmoothDownsampled`]: run the chunked EMA
+//!     `z̄ₖ = Pₖ xˢ⁺¹ₖ + (1 − Pₖ) z̄ₖ₋₁` over `xˢ⁺¹`, reusing the stage smooth
+//!     carry.
 //!
 //! - `cₜ = pₜ` where `bₜ = 1`, else `1 − pₜ`: the confidence of the decision
 //!   at position `t`. `STE(c) = c + sg(1 − c)` is `1` in the forward pass,
@@ -55,9 +66,9 @@
 //! has its own [`BlockConfig`] (so its own width) and its own
 //! [`NetworkShape`] (virtual layers, MLP, residuals, …). See [`HNetShape`].
 //!
-//! `forward` and `zero_caches` need only [`Block`], so a bidirectional block
-//! ([`BidiBlock`]) can run in a 1-D H-Net (ADR-0015). `step` needs
-//! [`CausalBlock`].
+//! `forward`, `forward_main` and `zero_caches` need only [`Block`], so a
+//! bidirectional block ([`BidiBlock`]) can run in a 1-D H-Net (ADR-0015).
+//! `step` needs [`CausalBlock`].
 //!
 //! ## Execution
 //!
@@ -127,8 +138,22 @@ pub enum StepMode {
     Gathered,
 }
 
-/// One stage of an [`HNet`]: an encoder, a router, the dechunking residual
-/// and a decoder, around the inner H-Net.
+/// How a decoder-less stage routes task gradients to its router on the
+/// downward path before the inner H-Net.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DownsampleGrad {
+    /// Pass gathered encoder vectors to the inner H-Net unchanged.
+    #[default]
+    None,
+    /// Multiply gathered encoder vectors by `STE(Pₖ)` before the inner H-Net.
+    ScaleKeptSte,
+    /// Run the chunked EMA smoothing over gathered encoder vectors before the
+    /// inner H-Net, reusing the stage smooth carry.
+    SmoothDownsampled,
+}
+
+/// One stage of an [`HNet`]: an encoder, a router and an optional decoder
+/// (with dechunking residual), around the inner H-Net.
 #[derive(Module, Debug)]
 pub struct HNetStage<E: Module> {
     /// The vector appended to the input at each position when this stage is
@@ -144,19 +169,22 @@ pub struct HNetStage<E: Module> {
     #[module(skip)]
     pub routing_mode: RoutingMode,
     /// Force `p = 1.0` at the last real position of each non-empty row in a
-    /// finite `forward`.
+    /// finite `forward` or `forward_main`.
     #[module(skip)]
     pub force_last: bool,
+    /// Downsampler gradient path for decoder-less stages ([`DownsampleGrad`]).
+    #[module(skip)]
+    pub downsample_grad: DownsampleGrad,
     /// Optional learnable fresh-row initial smooth vector `z̄₀` (`[d]`), zero
     /// at init. `None` uses a constant zero carry.
     pub init_smooth: Option<Param<Tensor<1>>>,
     /// `W_r`: the residual from the encoder output to the decoder input. Zero
-    /// at init.
-    pub residual_proj: Linear,
-    /// The decoder stack.
-    pub decoder: Layers<E>,
-    /// The final RMSNorm of the decoder.
-    pub decoder_norm: RmsNorm,
+    /// at init. `None` on a decoder-less stage.
+    pub residual_proj: Option<Linear>,
+    /// The optional decoder stack (`None` on a decoder-less stage).
+    pub decoder: Option<Layers<E>>,
+    /// The final RMSNorm of the decoder (`None` on a decoder-less stage).
+    pub decoder_norm: Option<RmsNorm>,
 }
 
 /// The main stack of an [`HNet`]: the innermost layer stack, on the most
@@ -277,6 +305,18 @@ impl<M: Block> HNetMain<M>
 where
     M::Options: Clone,
 {
+    fn forward_full(
+        &self,
+        x_bsd: Tensor<3>,
+        caches: Option<Vec<M::Cache>>,
+        options: M::Options,
+        pad_bs: Option<Tensor<2, Bool>>,
+    ) -> (Tensor<3>, Vec<M::Cache>) {
+        let x_bsd = widen(x_bsd, &self.pad_dimension);
+        let (y_bsd, caches) = self.layers.forward(x_bsd, caches, options, None, pad_bs);
+        (self.norm.forward(y_bsd), caches)
+    }
+
     fn forward(
         &self,
         x_bsd: Tensor<3>,
@@ -285,9 +325,8 @@ where
         pad_bs: Option<Tensor<2, Bool>>,
     ) -> (Tensor<3>, Vec<M::Cache>) {
         let [_batch, _sequence, d_in] = x_bsd.dims();
-        let x_bsd = widen(x_bsd, &self.pad_dimension);
-        let (y_bsd, caches) = self.layers.forward(x_bsd, caches, options, None, pad_bs);
-        (narrow_last(self.norm.forward(y_bsd), d_in), caches)
+        let (y_bsd, caches) = self.forward_full(x_bsd, caches, options, pad_bs);
+        (narrow_last(y_bsd, d_in), caches)
     }
 }
 
@@ -311,6 +350,14 @@ impl<E: Module, M: Module> HNet<E, M> {
             Some(stage) => stage.width(),
             None => self.main.width(),
         }
+    }
+
+    /// Whether every stage has a decoder (always `true` when there are no
+    /// stages).
+    pub fn has_decoders(&self) -> bool {
+        self.stages
+            .iter()
+            .all(|s| s.decoder.is_some() && s.decoder_norm.is_some() && s.residual_proj.is_some())
     }
 }
 
@@ -341,6 +388,131 @@ where
         self.forward_with_forced_pos(x, caches, options, pad, None)
     }
 
+    /// The downward-only full-sequence pass through the encoders and main
+    /// stack: `[batch, sequence, d₀]` → `[batch, K_main, d_main]`.
+    ///
+    /// Runs on both decoder-less H-Nets and full H-Nets (skipping every
+    /// decoder). Returns the main-stack outputs at full `main.width()`, the
+    /// optional right-padding mask, the updated caches, and one [`Routing`]
+    /// per stage. The padding mask is `None` when every row has length
+    /// `K_main`, including `K_main == 0`. When any stage keeps zero positions,
+    /// returns a zero-length tensor `[batch, 0, d_main]` with `pad = None`.
+    pub fn forward_main(
+        &self,
+        x: Tensor<3>,
+        caches: Option<HNetCaches<E, M>>,
+        options: (E::Options, M::Options),
+        pad: Option<Tensor<2, Bool>>,
+    ) -> (Tensor<3>, Option<Tensor<2, Bool>>, HNetCaches<E, M>, Vec<Routing>) {
+        if let Some(caches) = &caches {
+            assert_eq!(caches.stages.len(), self.stages.len(), "one cache per stage");
+        }
+        let mut routing = Vec::with_capacity(self.stages.len());
+        let (y, pad_main, caches) = self.forward_main_from(0, x, caches, &options, pad, &mut routing);
+        (y, pad_main, caches, routing)
+    }
+
+    /// [`Self::forward_main`] from stage `s` inward. `caches` holds the stages
+    /// from `s` inward (its stage `0` is stage `s`).
+    fn forward_main_from(
+        &self,
+        s: usize,
+        x_bsd: Tensor<3>,
+        caches: Option<HNetCaches<E, M>>,
+        options: &(E::Options, M::Options),
+        pad_bs: Option<Tensor<2, Bool>>,
+        routing: &mut Vec<Routing>,
+    ) -> (Tensor<3>, Option<Tensor<2, Bool>>, HNetCaches<E, M>) {
+        let Some(stage) = self.stages.get(s) else {
+            let main = caches.map(|c| c.main);
+            let (y_bsd, main) = self.main.forward_full(x_bsd, main, options.1.clone(), pad_bs.clone());
+            return (y_bsd, pad_bs, HNetCaches { stages: Vec::new(), main });
+        };
+        let [batch, _sequence, _d_in] = x_bsd.dims();
+        let device = x_bsd.device();
+        let dtype = x_bsd.dtype();
+        let d = stage.width();
+        let (head, rest) = match caches {
+            Some(mut c) => {
+                let head = c.stages.remove(0);
+                (Some(head), Some(c))
+            }
+            None => (None, None),
+        };
+        let (enc, router, carry_bd, dec) = match head {
+            Some(h) => (Some(h.encoder), h.router, h.smooth_bd, h.decoder),
+            None => (
+                None,
+                stage.router.zero_cache(batch, d, &device),
+                stage.initial_smooth(batch, &device),
+                stage
+                    .decoder
+                    .as_ref()
+                    .map_or_else(Vec::new, |dec| dec.zero_caches(batch, &device)),
+            ),
+        };
+
+        // Encode.
+        let x_bsd = widen(x_bsd, &stage.pad_dimension);
+        let (xh_bsd, enc) = stage.encoder.forward(x_bsd, enc, options.0.clone(), None, pad_bs.clone());
+        let xh_bsd = stage.encoder_norm.forward(xh_bsd);
+
+        // Route. No absent position is kept.
+        let mut p_bs = stage.router.probs(xh_bsd.clone(), &router, stage.routing_mode);
+        if stage.force_last {
+            p_bs = force_last_real(p_bs, pad_bs.as_ref());
+        }
+        let b_bs = p_bs.clone().greater_elem(0.5);
+        let b_bs = match &pad_bs {
+            Some(pad_bs) => b_bs.bool_and(pad_bs.clone().bool_not()),
+            None => b_bs,
+        };
+        routing.push(Routing { prob_bs: p_bs.clone(), kept_bs: b_bs.clone(), pad_bs: pad_bs.clone() });
+        let router = router.after_positions(xh_bsd.clone(), pad_bs.as_ref());
+
+        // Chunk and run the inner H-Net.
+        let plan = chunk::plan(b_bs, self.chunk_multiple);
+        let (y_main, pad_main, smooth_bd, mut rest) = if plan.len == 0 {
+            // No position is kept, so the inner H-Net does not run.
+            let rest = rest.unwrap_or_else(|| self.zero_caches_from(s + 1, batch, &device));
+            routing.extend((s + 1..self.stages.len()).map(|_| Routing::absent(batch, &device)));
+            let empty = Tensor::zeros([batch, 0, self.main.width()], (&device, dtype));
+            (empty, None, carry_bd, rest)
+        } else {
+            let x_inner_bkd = chunk::gather_positions(xh_bsd, plan.src_bk.clone());
+            let (x_inner_bkd, smooth_bd) = match stage.downsample_grad {
+                DownsampleGrad::None => (x_inner_bkd, carry_bd),
+                DownsampleGrad::ScaleKeptSte => {
+                    let p_bk = p_bs.gather(1, plan.src_bk);
+                    let p_bk = match &plan.pad_bk {
+                        Some(pad_bk) => p_bk.mask_fill(pad_bk.clone(), 0.0),
+                        None => p_bk,
+                    };
+                    let ste_bk = (p_bk.clone() - p_bk.detach()) + 1.0;
+                    (x_inner_bkd * ste_bk.unsqueeze_dim(2), carry_bd)
+                }
+                DownsampleGrad::SmoothDownsampled => {
+                    let p_bk = p_bs.gather(1, plan.src_bk);
+                    let zbar_bkd = smooth(
+                        x_inner_bkd,
+                        p_bk,
+                        plan.pad_bk.clone(),
+                        carry_bd,
+                        self.smooth_scan_block,
+                    );
+                    let smooth_bd = zbar_bkd.clone().narrow(1, plan.len - 1, 1).reshape([batch, d]);
+                    (zbar_bkd, smooth_bd)
+                }
+            };
+            let (y_main, pad_main, rest) =
+                self.forward_main_from(s + 1, x_inner_bkd, rest, options, plan.pad_bk, routing);
+            (y_main, pad_main, smooth_bd, rest)
+        };
+
+        rest.stages.insert(0, HNetStageCache { encoder: enc, router, smooth_bd, decoder: dec });
+        (y_main, pad_main, rest)
+    }
+
     /// [`Self::forward`] with an optional position forced to `p = 1.0` at
     /// stage 0.
     pub(crate) fn forward_with_forced_pos(
@@ -351,6 +523,10 @@ where
         pad: Option<Tensor<2, Bool>>,
         force_stage0_pos: Option<usize>,
     ) -> (Tensor<3>, HNetCaches<E, M>, Vec<Routing>) {
+        assert!(
+            self.has_decoders(),
+            "HNet::forward requires a decoder on every stage. Call HNet::forward_main on a decoder-less H-Net.",
+        );
         if let Some(caches) = &caches {
             assert_eq!(caches.stages.len(), self.stages.len(), "one cache per stage");
         }
@@ -360,7 +536,7 @@ where
     }
 
     /// The zero caches of the whole H-Net, for `batch` rows on `device`. The
-    /// same caches serve `forward` and `step`.
+    /// same caches serve `forward`, `forward_main` and `step`.
     pub fn zero_caches(&self, batch: usize, device: &Device) -> HNetCaches<E, M> {
         self.zero_caches_from(0, batch, device)
     }
@@ -375,7 +551,10 @@ where
                     encoder: stage.encoder.zero_caches(batch, device),
                     router: stage.router.zero_cache(batch, d, device),
                     smooth_bd: stage.initial_smooth(batch, device),
-                    decoder: stage.decoder.zero_caches(batch, device),
+                    decoder: stage
+                        .decoder
+                        .as_ref()
+                        .map_or_else(Vec::new, |dec| dec.zero_caches(batch, device)),
                 }
             })
             .collect();
@@ -423,7 +602,8 @@ where
         let x_bsd = widen(x_bsd, &stage.pad_dimension);
         let (xh_bsd, enc) = stage.encoder.forward(x_bsd, enc, options.0.clone(), None, pad_bs.clone());
         let xh_bsd = stage.encoder_norm.forward(xh_bsd);
-        let residual_bsd = stage.residual_proj.forward(xh_bsd.clone());
+        let residual_proj = stage.residual_proj.as_ref().expect("decoder stage has residual_proj");
+        let residual_bsd = residual_proj.forward(xh_bsd.clone());
 
         // Route. No absent position is kept.
         let mut p_bs = stage.router.probs(xh_bsd.clone(), &router, stage.routing_mode);
@@ -463,8 +643,10 @@ where
 
         // Dechunk, then decode.
         let z_bsd = confident(up_bsd, p_bs, b_bs, residual_bsd);
-        let (y_bsd, dec) = stage.decoder.forward(z_bsd, dec, options.0.clone(), None, pad_bs);
-        let y_bsd = narrow_last(stage.decoder_norm.forward(y_bsd), d_in);
+        let decoder = stage.decoder.as_ref().expect("decoder stage has decoder");
+        let decoder_norm = stage.decoder_norm.as_ref().expect("decoder stage has decoder_norm");
+        let (y_bsd, dec) = decoder.forward(z_bsd, dec, options.0.clone(), None, pad_bs);
+        let y_bsd = narrow_last(decoder_norm.forward(y_bsd), d_in);
 
         let mut caches = rest;
         caches.stages.insert(0, HNetStageCache { encoder: enc, router, smooth_bd, decoder: dec });
@@ -499,6 +681,10 @@ where
         mode: StepMode,
         force_stage0: bool,
     ) -> (Tensor<2>, HNetCaches<E, M>, Vec<Routing>) {
+        assert!(
+            self.has_decoders(),
+            "HNet::step requires a decoder on every stage. Call HNet::forward_main on a decoder-less H-Net.",
+        );
         let [batch, _d] = x.dims();
         let caches = caches.unwrap_or_else(|| self.zero_caches(batch, &x.device()));
         assert_eq!(caches.stages.len(), self.stages.len(), "one cache per stage");
@@ -531,7 +717,8 @@ where
         let x_bd = widen(x_bd, &stage.pad_dimension);
         let (xh_bd, enc) = stage.encoder.step(x_bd, Some(head.encoder), None);
         let xh_bd = stage.encoder_norm.forward(xh_bd);
-        let residual_bd = stage.residual_proj.forward(xh_bd.clone());
+        let residual_proj = stage.residual_proj.as_ref().expect("decoder stage has residual_proj");
+        let residual_bd = residual_proj.forward(xh_bd.clone());
 
         // Route.
         let mut p_b = stage.router.step_prob(xh_bd.clone(), &head.router, stage.routing_mode);
@@ -603,8 +790,10 @@ where
             residual_bd.unsqueeze_dim(1),
         )
         .squeeze_dim(1);
-        let (y_bd, dec) = stage.decoder.step(z_bd, Some(head.decoder), None);
-        let y_bd = narrow_last(stage.decoder_norm.forward(y_bd), d_in);
+        let decoder = stage.decoder.as_ref().expect("decoder stage has decoder");
+        let decoder_norm = stage.decoder_norm.as_ref().expect("decoder stage has decoder_norm");
+        let (y_bd, dec) = decoder.step(z_bd, Some(head.decoder), None);
+        let y_bd = narrow_last(decoder_norm.forward(y_bd), d_in);
 
         rest.stages.insert(0, HNetStageCache { encoder: enc, router, smooth_bd: zbar_bd, decoder: dec });
         (y_bd, rest)

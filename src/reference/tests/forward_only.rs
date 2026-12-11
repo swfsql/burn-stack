@@ -11,8 +11,9 @@ use crate::block_contract::{
 };
 use crate::modules::bidi::BidiBlock;
 use crate::modules::hnet::{
-    HNet, HNetCaches, HNetMain, HNetShape, HNetStage, HNetStageCache, HNetStageShape,
-    HNetVocabNetwork, HNetVocabShape, Router, RouterKind, Routing, RoutingMode, cache::gather_rows,
+    DownsampleGrad, HNet, HNetCaches, HNetMain, HNetShape, HNetStage, HNetStageCache,
+    HNetStageShape, HNetVocabNetwork, HNetVocabShape, Router, RouterKind, Routing, RoutingMode,
+    cache::gather_rows,
 };
 use crate::modules::{Block, BlockConfig, LatentNetwork, Layer, NetworkShape};
 use crate::utils::UntiedParam;
@@ -123,6 +124,7 @@ fn forward_only_stage(stage: HNetStage<RefBlock>) -> HNetStage<ForwardOnlyBlock>
         router,
         routing_mode,
         force_last,
+        downsample_grad,
         init_smooth,
         residual_proj,
         decoder,
@@ -135,9 +137,10 @@ fn forward_only_stage(stage: HNetStage<RefBlock>) -> HNetStage<ForwardOnlyBlock>
         router,
         routing_mode,
         force_last,
+        downsample_grad,
         init_smooth,
         residual_proj,
-        decoder: forward_only_stack(decoder),
+        decoder: decoder.map(forward_only_stack),
         decoder_norm,
     }
 }
@@ -312,7 +315,7 @@ fn an_hnet_runs_a_block_without_a_step() {
     let tol = dtype_tol(ROUNDING_TOL);
 
     for mode in [RoutingMode::Start, RoutingMode::End] {
-        let stage = HNetStageShape::new(NetworkShape::new(2), NetworkShape::new(2))
+        let stage = HNetStageShape::with_stacks(NetworkShape::new(2), NetworkShape::new(2))
             .with_routing_mode(mode)
             .with_learnable_init_smooth(true);
         let hnet_shape = HNetShape::new(vec![stage], NetworkShape::new(2))
@@ -360,7 +363,9 @@ fn redraw_normal<const D: usize>(param: Param<Tensor<D>>, std: f64) -> Param<Ten
 /// tests exercise both the residual path and active chunking.
 fn activate_bidi_stages(stages: &mut [HNetStage<BidiBlock<RefBlock>>]) {
     for stage in stages {
-        stage.residual_proj.weight = redraw_normal(stage.residual_proj.weight.clone(), 0.3);
+        if let Some(proj) = &mut stage.residual_proj {
+            proj.weight = redraw_normal(proj.weight.clone(), 0.3);
+        }
         if let Router::Predictor(pred) = &mut stage.router {
             pred.proj.weight = redraw_normal(pred.proj.weight.clone(), 0.8);
             pred.proj.bias = pred.proj.bias.clone().map(|b| redraw_normal(b, 0.2));
@@ -395,12 +400,12 @@ fn an_hnet_runs_bidirectional_blocks_in_start_and_end_modes() {
     ];
 
     for (name, mode, kind, merge) in cases {
-        let stage0 = HNetStageShape::new(NetworkShape::new(2), NetworkShape::new(2))
+        let stage0 = HNetStageShape::with_stacks(NetworkShape::new(2), NetworkShape::new(2))
             .with_routing_mode(mode)
             .with_router_kind(kind)
             .with_learnable_init_smooth(true)
             .with_force_last(mode == RoutingMode::End);
-        let stage1 = HNetStageShape::new(NetworkShape::new(1), NetworkShape::new(1))
+        let stage1 = HNetStageShape::with_stacks(NetworkShape::new(1), NetworkShape::new(1))
             .with_routing_mode(mode)
             .with_router_kind(RouterKind::Cosine)
             .with_force_last(mode == RoutingMode::End);
@@ -478,7 +483,7 @@ fn an_hnet_runs_bidirectional_blocks_in_start_and_end_modes() {
 
     // Zero-init `Predictor` in `End` mode keeps no position, so the inner
     // bidirectional H-Net skips cleanly and keeps its zero caches.
-    let zero_stage = HNetStageShape::new(NetworkShape::new(1), NetworkShape::new(1))
+    let zero_stage = HNetStageShape::with_stacks(NetworkShape::new(1), NetworkShape::new(1))
         .with_routing_mode(RoutingMode::End)
         .with_router_kind(RouterKind::Predictor);
     let zero_shape = HNetShape::new(vec![zero_stage.clone(), zero_stage], NetworkShape::new(1));
@@ -497,4 +502,185 @@ fn an_hnet_runs_bidirectional_blocks_in_start_and_end_modes() {
     );
     let main_diff = cache_diff(c_skip.main, zero_caches.main);
     assert!(main_diff <= dtype_tol(ROUNDING_TOL), "skipped main cache changed by {main_diff}");
+}
+
+/// Panic unless the outputs, optional main padding mask, caches and routing
+/// of a forward-only `HNet::forward_main` run match those of [`RefBlock`].
+fn assert_same_hnet_main_run(
+    want: (Tensor<3>, Option<Tensor<2, Bool>>, HNetCaches<RefBlock, RefBlock>, Vec<Routing>),
+    got: (Tensor<3>, Option<Tensor<2, Bool>>, HNetCaches<ForwardOnlyBlock, ForwardOnlyBlock>, Vec<Routing>),
+    label: &str,
+) {
+    let tol = dtype_tol(ROUNDING_TOL);
+    assert_eq!(got.0.dims(), want.0.dims(), "{label}: output shapes differ");
+    if want.0.dims()[1] > 0 {
+        let diff = max_rel_diff(got.0, want.0);
+        assert!(diff <= tol, "{label}: the outputs differ by {diff}. The tolerance is {tol}.");
+    }
+    match (&want.1, &got.1) {
+        (None, None) => {}
+        (Some(w), Some(g)) => assert_eq!(bools(g.clone()), bools(w.clone()), "{label}: pad_main differs"),
+        _ => panic!("{label}: pad_main presence differs"),
+    }
+    let diff = cache_diff(as_ref_hnet_caches(got.2), want.2);
+    assert!(diff <= tol, "{label}: the final caches differ by {diff}. The tolerance is {tol}.");
+    assert_same_routing(&want.3, &got.3, label);
+}
+
+/// `HNet::forward_main` runs blocks with only the forward on decoder-less
+/// stages (single-stage, multi-stage with `ScaleKeptSte` and
+/// `SmoothDownsampled`, and zero-chunk skip) and on full H-Nets.
+#[test]
+fn an_hnet_runs_forward_main_with_a_block_without_a_step() {
+    let device = test_device();
+    let pad_bs = Tensor::<2, Int>::from_ints([[0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 1, 1, 1]], &device).bool();
+    let x = randn3(2, 7, &device);
+    let tol = dtype_tol(ROUNDING_TOL);
+
+    // Multi-stage decoder-less H-Nets across `DownsampleGrad` modes.
+    for grad in [DownsampleGrad::None, DownsampleGrad::ScaleKeptSte, DownsampleGrad::SmoothDownsampled] {
+        let s0 = HNetStageShape::new(NetworkShape::new(2))
+            .with_routing_mode(RoutingMode::End)
+            .with_force_last(true)
+            .with_learnable_init_smooth(true)
+            .with_downsample_grad(grad);
+        let s1 = HNetStageShape::new(NetworkShape::new(1))
+            .with_routing_mode(RoutingMode::Start)
+            .with_downsample_grad(grad);
+        let hnet_shape = HNetShape::new(vec![s0, s1], NetworkShape::new(2))
+            .with_chunk_multiple(2)
+            .with_smooth_scan_block(4);
+        let blocks = [RefBlockConfig::new(D_MODEL), RefBlockConfig::new(D_MODEL + 2)];
+        let main = RefBlockConfig::new(D_MODEL + 4);
+        let reference = hnet_shape.init(&blocks, &main, &device);
+        let forward_only = forward_only_hnet(reference.clone());
+
+        let zero_want = reference.zero_caches(2, &device);
+        let zero_got = forward_only.zero_caches(2, &device);
+        let diff = cache_diff(as_ref_hnet_caches(zero_got.clone()), zero_want.clone());
+        assert!(diff <= tol, "{grad:?}: zero caches differ by {diff}. The tolerance is {tol}.");
+
+        let want = reference.forward_main(x.clone(), Some(zero_want), ((), ()), Some(pad_bs.clone()));
+        let got = forward_only.forward_main(x.clone(), Some(zero_got), ((), ()), Some(pad_bs.clone()));
+        assert_eq!(got.0.dims()[2], D_MODEL + 4);
+        assert_same_hnet_main_run(want, got, &format!("forward-only decoder-less {grad:?}"));
+    }
+
+    // Full H-Net (with decoders) running `forward_main`.
+    let full_stage = HNetStageShape::with_stacks(NetworkShape::new(2), NetworkShape::new(2))
+        .with_routing_mode(RoutingMode::End)
+        .with_force_last(true);
+    let full_shape = HNetShape::new(vec![full_stage], NetworkShape::new(2));
+    let full_ref = full_shape.init(&[RefBlockConfig::new(D_MODEL)], &RefBlockConfig::new(D_MODEL + 2), &device);
+    let full_fwd = forward_only_hnet(full_ref.clone());
+    let want = full_ref.forward_main(x.clone(), None, ((), ()), Some(pad_bs.clone()));
+    let got = full_fwd.forward_main(x.clone(), None, ((), ()), Some(pad_bs));
+    assert_eq!(got.0.dims()[2], D_MODEL + 2);
+    assert_same_hnet_main_run(want, got, "forward-only full HNet forward_main");
+
+    // Zero-chunk skip on a decoder-less `ForwardOnlyBlock` H-Net.
+    let zero_stage = HNetStageShape::new(NetworkShape::new(1))
+        .with_routing_mode(RoutingMode::End)
+        .with_router_kind(RouterKind::Predictor);
+    let zero_shape = HNetShape::new(vec![zero_stage], NetworkShape::new(1));
+    let zero_ref = zero_shape.init(&[RefBlockConfig::new(D_MODEL)], &RefBlockConfig::new(D_MODEL + 2), &device);
+    let zero_fwd = forward_only_hnet(zero_ref.clone());
+    let want = zero_ref.forward_main(x.clone(), None, ((), ()), None);
+    let got = zero_fwd.forward_main(x, None, ((), ()), None);
+    assert_eq!(got.0.dims(), [2, 0, D_MODEL + 2]);
+    assert!(got.1.is_none());
+    assert_same_hnet_main_run(want, got, "forward-only zero-chunk skip");
+}
+
+/// A decoder-less bidirectional 1-D H-Net (`BidiBlock<RefBlock>`) runs
+/// `forward_main` across `ScaleKeptSte` and `SmoothDownsampled`, isolates
+/// padded rows, and routes task gradients to every stage router.
+#[test]
+fn a_decoderless_hnet_runs_bidirectional_blocks_through_forward_main() {
+    let device = test_device().autodiff();
+    let lens = [9usize, 4, 0];
+    let seq = lens[0];
+    let pad_bs = Tensor::<1, Int>::arange(0..seq as i64, &device)
+        .reshape([1, seq])
+        .expand([3, seq])
+        .greater_equal(Tensor::<2, Int>::from_data([[9], [4], [0]], &device).expand([3, seq]));
+    let x = randn3(3, seq, &device);
+    let row_cache = |c: HNetCaches<BidiBlock<RefBlock>, BidiBlock<RefBlock>>, b: usize| {
+        let idx = Tensor::<1, Int>::from_data([b as i64], &device);
+        gather_rows(c, &idx)
+    };
+
+    for grad in [DownsampleGrad::ScaleKeptSte, DownsampleGrad::SmoothDownsampled] {
+        let stage0 = HNetStageShape::new(NetworkShape::new(2))
+            .with_routing_mode(RoutingMode::End)
+            .with_router_kind(RouterKind::Cosine)
+            .with_learnable_init_smooth(grad == DownsampleGrad::SmoothDownsampled)
+            .with_force_last(true)
+            .with_downsample_grad(grad);
+        let stage1 = HNetStageShape::new(NetworkShape::new(1))
+            .with_routing_mode(RoutingMode::End)
+            .with_router_kind(RouterKind::Predictor)
+            .with_force_last(true)
+            .with_downsample_grad(grad);
+        let hnet_shape = HNetShape::new(vec![stage0, stage1], NetworkShape::new(2))
+            .with_chunk_multiple(2)
+            .with_smooth_scan_block(4);
+        let stage_blocks = [
+            BidiBlockConfig::new(RefBlockConfig::new(D_MODEL), OutputMergeConfig::CatLinear),
+            BidiBlockConfig::new(RefBlockConfig::new(D_MODEL + 2), OutputMergeConfig::Mean),
+        ];
+        let main_block = BidiBlockConfig::new(RefBlockConfig::new(D_MODEL + 4), OutputMergeConfig::CatLinear);
+        let mut net = hnet_shape.init(&stage_blocks, &main_block, &device);
+        activate_bidi_stages(&mut net.stages);
+
+        let zero = net.zero_caches(3, &device);
+        let (y_pad, pad_main, c_pad, r_pad) = net.forward_main(x.clone(), None, ((), ()), Some(pad_bs.clone()));
+        let [_, k_main, d_main] = y_pad.dims();
+        assert_eq!(d_main, D_MODEL + 4);
+        let pad_flags = bools(pad_main.clone().expect("empty row 2 produces inner padding"));
+        let real_of = |b: usize| pad_flags[b * k_main..(b + 1) * k_main].iter().filter(|&&p| !p).count();
+
+        for (b, &len) in lens.iter().enumerate() {
+            if len == 0 {
+                assert_eq!(real_of(b), 0, "{grad:?}: empty row must have 0 chunks");
+                let diff = cache_diff(row_cache(c_pad.clone(), b), row_cache(zero.clone(), b));
+                assert!(diff < dtype_tol(TOL), "{grad:?}: empty row cache changed by {diff}");
+                continue;
+            }
+            let x_b = x.clone().narrow(0, b, 1).narrow(1, 0, len);
+            let (y_b, pad_b, c_b, _) = net.forward_main(x_b, None, ((), ()), None);
+            let k_b = y_b.dims()[1];
+            let real_b = match pad_b {
+                None => k_b,
+                Some(p) => bools(p).iter().filter(|&&v| !v).count(),
+            };
+            assert_eq!(real_of(b), real_b, "{grad:?}: row {b} chunk count");
+            let y_got = y_pad.clone().narrow(0, b, 1).narrow(1, 0, real_b);
+            assert_same_outputs(y_b.narrow(1, 0, real_b), y_got, &format!("{grad:?}: row {b} outputs"));
+            let diff = cache_diff(row_cache(c_pad.clone(), b), c_b);
+            assert!(diff < dtype_tol(TOL), "{grad:?}: row {b} caches differ by {diff}");
+        }
+        assert!(r_pad[0].kept_bs.clone().int().into_data().try_into_vec_as::<i64>().unwrap()[8] != 0);
+
+        // Task loss alone differentiates every float parameter, with non-zero
+        // gradients on every stage router and learnable `init_smooth`.
+        let x_unpadded = randn3(2, 12, &device);
+        let (y_ad, pad_ad, _, _) = net.forward_main(x_unpadded, None, ((), ()), None);
+        let [b, k, d] = y_ad.dims();
+        let w = Tensor::random([b, k, d], Distribution::Normal(0.0, 1.0), &device);
+        let prod = match pad_ad {
+            Some(p) => (y_ad * w).mask_fill(p.unsqueeze_dim::<3>(2).expand([b, k, d]), 0.0),
+            None => y_ad * w,
+        };
+        let grads = prod.sum().backward();
+        for (path, grad_t) in param_grads(&net, &grads) {
+            let g = grad_t.unwrap_or_else(|| panic!("{grad:?}: `{path}` got no gradient"));
+            if path.contains(".router.") || path.contains("init_smooth") {
+                assert!(
+                    g.abs().max().into_scalar::<f32>() > dtype_tol(1e-6),
+                    "{grad:?}: `{path}` got near-zero gradient",
+                );
+            }
+        }
+    }
 }

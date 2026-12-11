@@ -4,22 +4,25 @@
 //! the model config of a consumer is a shape plus its block configs:
 //! `{ shape: HNetShape, stage_blocks: Vec<CE>, main_block: CM }`. The block
 //! config of stage `s` sets the width of that stage, and it builds both its
-//! encoder and its decoder. Each layer stack (the encoder and the decoder of
-//! each stage, and the main stack) has its own
+//! encoder and its optional decoder. Either every stage has a decoder or none
+//! does. Each layer stack (the encoder and optional decoder of each stage,
+//! and the main stack) has its own
 //! [`NetworkShape`](crate::modules::NetworkShape).
 //!
 //! **The init.** Each stack takes the
 //! [`InitPolicy`](crate::utils::InitPolicy) of its own shape. Its
 //! residual rescale counts the residual branches of every stack from the
 //! outermost encoder down to that stack, as the reference does. Stage `s`
-//! counts the encoders and decoders of stages `0..=s`. The main stack counts
-//! those and its own.
+//! counts the encoders and present decoders of stages `0..=s`. The main stack
+//! counts those and its own.
 //!
 //! The router (`Cosine` identity, `Predictor` zero) keeps its own init. The
 //! initial smooth vectors, the dechunking residual and the width vectors also
 //! start at zero.
 
-use crate::modules::hnet::{HNet, HNetMain, HNetStage, HNetVocabNetwork, Router, RouterKind, RoutingMode};
+use crate::modules::hnet::{
+    DownsampleGrad, HNet, HNetMain, HNetStage, HNetVocabNetwork, Router, RouterKind, RoutingMode,
+};
 use crate::modules::network::padded_vocab;
 use crate::modules::{BlockConfig, Layers, NetworkShape, RmsNormConfig};
 use crate::utils::InitPolicy;
@@ -28,13 +31,13 @@ use burn::module::Param;
 use burn::nn::{EmbeddingConfig, LinearConfig};
 use burn::prelude::*;
 
-/// The two stacks and routing settings of one stage.
+/// The stacks and routing settings of one stage.
 #[derive(Config, Debug)]
 pub struct HNetStageShape {
     /// The encoder stack.
     pub encoder: NetworkShape,
-    /// The decoder stack.
-    pub decoder: NetworkShape,
+    /// The optional decoder stack (`None` for a decoder-less stage).
+    pub decoder: Option<NetworkShape>,
     /// Paired routing mode ([`RoutingMode::Start`] default, or
     /// [`RoutingMode::End`]).
     #[config(default = "RoutingMode::Start")]
@@ -48,9 +51,21 @@ pub struct HNetStageShape {
     #[config(default = false)]
     pub learnable_init_smooth: bool,
     /// Force `p = 1.0` at the last real (non-padded) position of each
-    /// non-empty row in a finite `forward`.
+    /// non-empty row in a finite `forward` or `forward_main`.
     #[config(default = false)]
     pub force_last: bool,
+    /// Downsampler gradient path on a decoder-less stage
+    /// ([`DownsampleGrad::None`] default). Must be [`DownsampleGrad::None`]
+    /// when `decoder` is `Some`.
+    #[config(default = "DownsampleGrad::None")]
+    pub downsample_grad: DownsampleGrad,
+}
+
+impl HNetStageShape {
+    /// Build a two-stack stage with both an encoder and a decoder.
+    pub fn with_stacks(encoder: NetworkShape, decoder: NetworkShape) -> Self {
+        Self::new(encoder).with_decoder(Some(decoder))
+    }
 }
 
 /// The block-independent half of an [`HNet`] config.
@@ -102,7 +117,7 @@ impl HNetShape {
             .stages
             .iter()
             .map(|stage| {
-                depth += branches(&stage.encoder) + branches(&stage.decoder);
+                depth += branches(&stage.encoder) + stage.decoder.as_ref().map_or(0, branches);
                 depth
             })
             .collect();
@@ -119,6 +134,13 @@ impl HNetShape {
         device: &Device,
     ) -> HNet<CE::Block, CM::Block> {
         assert_eq!(stage_blocks.len(), self.stages.len(), "one block config per stage");
+        if let Some(first) = self.stages.first() {
+            let has_decoder = first.decoder.is_some();
+            assert!(
+                self.stages.iter().all(|s| s.decoder.is_some() == has_decoder),
+                "all H-Net stages must either have a decoder or omit it",
+            );
+        }
         let (depths, main_depth) = self.residual_depths();
         let pad_dimension = |d_in: Option<usize>, d: usize| {
             let d_in = d_in?;
@@ -137,11 +159,25 @@ impl HNetShape {
                     shape.router_kind != RouterKind::Predictor || shape.routing_mode == RoutingMode::End,
                     "stage {s}: RouterKind::Predictor requires RoutingMode::End",
                 );
+                assert!(
+                    shape.decoder.is_none() || shape.downsample_grad == DownsampleGrad::None,
+                    "stage {s}: non-None DownsampleGrad requires a decoder-less stage",
+                );
                 let d = block.d_model();
-                let mut residual_proj = LinearConfig::new(d, d).init(device);
-                // `Param::map` reads the flag again from the tensor that it gets.
-                residual_proj.weight =
-                    residual_proj.weight.map(|w| w.zeros_like().set_require_grad(w.is_require_grad()));
+                let (residual_proj, decoder, decoder_norm) = match &shape.decoder {
+                    Some(dec_shape) => {
+                        let mut residual_proj = LinearConfig::new(d, d).init(device);
+                        // `Param::map` reads the flag again from the tensor that it gets.
+                        residual_proj.weight =
+                            residual_proj.weight.map(|w| w.zeros_like().set_require_grad(w.is_require_grad()));
+                        (
+                            Some(residual_proj),
+                            Some(init_stack(dec_shape, block, depth, &format!("decoder {s}"), device)),
+                            Some(RmsNormConfig::new(d).init(device)),
+                        )
+                    }
+                    None => (None, None, None),
+                };
                 let stage = HNetStage {
                     pad_dimension: pad_dimension(d_in, d),
                     encoder: init_stack(&shape.encoder, block, depth, &format!("encoder {s}"), device),
@@ -149,12 +185,13 @@ impl HNetShape {
                     router: Router::init(shape.router_kind, d, device),
                     routing_mode: shape.routing_mode,
                     force_last: shape.force_last,
+                    downsample_grad: shape.downsample_grad,
                     init_smooth: shape
                         .learnable_init_smooth
                         .then(|| Param::from_tensor(Tensor::zeros([d], device))),
                     residual_proj,
-                    decoder: init_stack(&shape.decoder, block, depth, &format!("decoder {s}"), device),
-                    decoder_norm: RmsNormConfig::new(d).init(device),
+                    decoder,
+                    decoder_norm,
                 };
                 d_in = Some(d);
                 stage
@@ -187,9 +224,10 @@ impl HNetShape {
         assert_eq!(stage_blocks.len(), self.stages.len(), "one block config per stage");
         let mut plan = crate::optim::MuonPlan::empty();
         for (s, (shape, block)) in self.stages.iter().zip(stage_blocks).enumerate() {
-            plan = plan
-                .extend(shape.encoder.muon_plan(block).within(&format!("stages.{s}.encoder.")))
-                .extend(shape.decoder.muon_plan(block).within(&format!("stages.{s}.decoder.")));
+            plan = plan.extend(shape.encoder.muon_plan(block).within(&format!("stages.{s}.encoder.")));
+            if let Some(decoder) = &shape.decoder {
+                plan = plan.extend(decoder.muon_plan(block).within(&format!("stages.{s}.decoder.")));
+            }
         }
         plan.extend(self.main.muon_plan(main_block).within("main.layers."))
     }

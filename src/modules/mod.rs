@@ -80,8 +80,8 @@ pub use cache::{
     CacheTensors, TensorZip, cache_detach, cache_device, cache_from_inner, cache_to_inner, lift,
 };
 pub use hnet::{
-    HNet, HNetCaches, HNetShape, HNetStageShape, HNetVocabNetwork, HNetVocabShape, RouterKind,
-    Routing, RoutingMode, StepMode,
+    DownsampleGrad, HNet, HNetCaches, HNetShape, HNetStageShape, HNetVocabNetwork, HNetVocabShape,
+    RouterKind, Routing, RoutingMode, StepMode,
 };
 pub use layer::{Layer, LayerUntied};
 pub use layers::{Layers, LayersBuilder};

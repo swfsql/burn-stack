@@ -3,7 +3,7 @@
 //! optimizer, its report, and the update of an untied projection.
 
 use super::*;
-use crate::modules::hnet::{HNetShape, HNetStageShape, RouterKind, RoutingMode};
+use crate::modules::hnet::{DownsampleGrad, HNetShape, HNetStageShape, RouterKind, RoutingMode};
 use crate::modules::{LatentNetwork, LatentShape, NetworkShape, VocabShape};
 use crate::optim::report::{FloatParam, float_params, selected};
 use crate::optim::{MuonPlan, ProjScope, ProjSpec, SubProjection, muon_config};
@@ -308,12 +308,12 @@ fn describe_reports_every_parameter() {
 #[test]
 fn bidi_hnet_plan_fits_the_model() {
     let device = test_device().autodiff();
-    let stage0 = HNetStageShape::new(NetworkShape::new(1), NetworkShape::new(1))
+    let stage0 = HNetStageShape::with_stacks(NetworkShape::new(1), NetworkShape::new(1))
         .with_routing_mode(RoutingMode::End)
         .with_router_kind(RouterKind::Cosine)
         .with_learnable_init_smooth(true)
         .with_force_last(true);
-    let stage1 = HNetStageShape::new(NetworkShape::new(1), NetworkShape::new(1))
+    let stage1 = HNetStageShape::with_stacks(NetworkShape::new(1), NetworkShape::new(1))
         .with_routing_mode(RoutingMode::End)
         .with_router_kind(RouterKind::Predictor)
         .with_force_last(true);
@@ -382,5 +382,94 @@ fn bidi_hnet_plan_fits_the_model() {
     let mut optim = plan.build(&AdamWConfig::new().into(), &muon_config(1e-4));
     let (y, _, _) = model.forward(randn3(1, 6, &device), None, ((), ()), None);
     let grads = GradientsParams::from_grads(y.sum().backward(), &model);
+    let _model = optim.step(1e-3, model, grads);
+}
+
+/// A decoder-less bidirectional H-Net omits every absent decoder from its
+/// Muon plan and scopes encoder and main weights cleanly. It keeps routers
+/// and `init_smooth` on the fallback optimizer and runs a `ModuleOptimizer`
+/// step through `forward_main`.
+#[test]
+fn decoderless_bidi_hnet_plan_fits_the_model() {
+    let device = test_device().autodiff();
+    let stage0 = HNetStageShape::new(NetworkShape::new(1))
+        .with_routing_mode(RoutingMode::End)
+        .with_router_kind(RouterKind::Cosine)
+        .with_learnable_init_smooth(true)
+        .with_force_last(true)
+        .with_downsample_grad(DownsampleGrad::SmoothDownsampled);
+    let stage1 = HNetStageShape::new(NetworkShape::new(1))
+        .with_routing_mode(RoutingMode::End)
+        .with_router_kind(RouterKind::Predictor)
+        .with_force_last(true)
+        .with_downsample_grad(DownsampleGrad::ScaleKeptSte);
+    let shape = HNetShape::new(vec![stage0, stage1], NetworkShape::new(1));
+    let stage_blocks = [
+        BidiBlockConfig::new(RefBlockConfig::new(D_MODEL), OutputMergeConfig::CatLinear),
+        BidiBlockConfig::new(RefBlockConfig::new(D_MODEL + 2), OutputMergeConfig::Mean),
+    ];
+    let main_block = BidiBlockConfig::new(RefBlockConfig::new(D_MODEL + 4), OutputMergeConfig::CatLinear);
+
+    let plan = shape.muon_plan(&stage_blocks, &main_block);
+    let model = shape.init(&stage_blocks, &main_block, &device);
+    let params = float_params(&model);
+    assert_plan_fits(&plan, &params);
+
+    for spec in &plan.specs {
+        assert!(
+            !spec.within.iter().any(|w| w.contains(".decoder.")),
+            "decoder-less plan must omit decoder scope: {:?}",
+            spec.within,
+        );
+    }
+
+    let stacks = [
+        ("stages.0.encoder.", true),
+        ("stages.1.encoder.", false),
+        ("main.layers.", true),
+    ];
+    for (scope, has_cat_linear) in stacks {
+        let block_specs: Vec<_> = plan
+            .specs
+            .iter()
+            .filter(|s| s.scope == ProjScope::Block && s.within.iter().any(|w| w == scope))
+            .collect();
+        assert!(!block_specs.is_empty(), "scope `{scope}` has no block specs");
+        for spec in block_specs {
+            assert_bidi_passes_selected(spec, &params, scope);
+        }
+        let cat_specs: Vec<_> = plan
+            .specs
+            .iter()
+            .filter(|s| s.path == "CatLinear.weight" && s.within.iter().any(|w| w == scope))
+            .collect();
+        assert_eq!(cat_specs.len(), usize::from(has_cat_linear), "CatLinear spec count under `{scope}`");
+    }
+
+    let report = plan.describe(&model);
+    assert!(!report.contains(".decoder."), "unexpected decoder path in:\n{report}");
+    assert!(!report.contains("residual_proj"), "unexpected residual_proj path in:\n{report}");
+    let line = |path: &str| {
+        report
+            .lines()
+            .find(|l| l.contains(path))
+            .unwrap_or_else(|| panic!("no line for `{path}` in\n{report}"))
+            .to_string()
+    };
+    for fallback_path in [
+        "stages.0.router.Cosine.q_proj.weight",
+        "stages.0.router.Cosine.k_proj.weight",
+        "stages.0.init_smooth",
+        "stages.1.pad_dimension",
+        "stages.1.router.Predictor.proj.weight",
+        "stages.1.router.Predictor.proj.bias",
+        "main.pad_dimension",
+    ] {
+        assert!(line(fallback_path).ends_with("fallback"), "`{fallback_path}` must stay on fallback");
+    }
+
+    let mut optim = plan.build(&AdamWConfig::new().into(), &muon_config(1e-4));
+    let (y_main, _, _, _) = model.forward_main(randn3(1, 6, &device), None, ((), ()), None);
+    let grads = GradientsParams::from_grads(y_main.sum().backward(), &model);
     let _model = optim.step(1e-3, model, grads);
 }

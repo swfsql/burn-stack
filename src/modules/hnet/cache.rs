@@ -31,7 +31,7 @@ pub struct HNetStageCache<E: Block> {
     /// The smoothed chunk `z̄` of the last chunk of each row, `[batch,
     /// d_model]`: the carry of the EMA of the dechunking.
     pub smooth_bd: Tensor<2>,
-    /// The caches of the decoder stack.
+    /// The caches of the decoder stack (empty on a decoder-less stage).
     pub decoder: Vec<E::Cache>,
 }
 

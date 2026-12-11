@@ -13,26 +13,26 @@ task gradients to the router without a decoder. `HNet::forward_main` also runs
 on a full H-Net with decoders, enabling a training-only auxiliary decoder
 skipped at inference.
 
-- [ ] Change `HNetStageShape::decoder` to `Option<NetworkShape>` (keeping a
+- [x] Change `HNetStageShape::decoder` to `Option<NetworkShape>` (keeping a
   convenience constructor for two-stack stages) and enforce at `init` that
   either every stage has a decoder or none does.
-- [ ] Omit decoder stacks, decoder norms and residual projections when stages
+- [x] Omit decoder stacks, decoder norms and residual projections when stages
   have no decoder. Store an empty decoder cache list per stage and omit absent
   decoders from the Muon plan.
-- [ ] Add `HNet::forward_main` on the `Block` impl block returning main-stack
+- [x] Add `HNet::forward_main` on the `Block` impl block returning main-stack
   outputs, optional inner right-padding mask, caches and per-stage routing.
   Return a zero-length inner sequence cleanly when a stage keeps zero positions.
-- [ ] Panic with a clear message when a caller runs `HNet::forward` or
+- [x] Panic with a clear message when a caller runs `HNet::forward` or
   `HNet::step` on a decoder-less H-Net.
-- [ ] Add serializable `DownsampleGrad` (`None` default, `ScaleKeptSte`,
+- [x] Add serializable `DownsampleGrad` (`None` default, `ScaleKeptSte`,
   `SmoothDownsampled`) on the stage shape, applying `STE(P_k)` scaling or
   chunked EMA smoothing on the downward path before the inner H-Net.
-- [ ] Add tests over `RefBlock` and `ForwardOnlyBlock` checking single-stage and
+- [x] Add tests over `RefBlock` and `ForwardOnlyBlock` checking single-stage and
   multi-stage decoder-less `forward_main`, plus `forward_main` on a full H-Net.
   Also check `force_last` on padded batches, zero-chunk skip, mixed-decoder and
   missing-decoder panics, Muon plan coverage, and non-zero router gradients
   under `ScaleKeptSte` and `SmoothDownsampled`.
-- [ ] Run `./scripts/check.sh` and record any mutation checks for tests that
+- [x] Run `./scripts/check.sh` and record any mutation checks for tests that
   cannot fail first under `## Comments`.
 
 ## Context
@@ -60,4 +60,28 @@ Ticket 4 of 4 in `burn-stack`. Blocker `01` delivers `End` mode and
   gradients), §9.1 (`Param<T>`) and §11 (Traps).
 - Verification commands: `cargo test --lib --features examples-common -- --test-threads=1`
   and `./scripts/check.sh`.
+
+## Comments
+
+### Mutation result
+
+`forward_main_*` tests failed first against `todo!()`, and
+`downsample_grad_scale_kept_ste_*` / `downsample_grad_smooth_downsampled_*`
+failed first before `DownsampleGrad` was wired into `forward_main_from`. Five
+mutations checked the signature-coupled tests that passed on their first run:
+
+- Skipping the all-or-none decoder check in `HNetShape::init` failed
+  `mixed_decoder_presence_some_then_none_panics` and
+  `mixed_decoder_presence_none_then_some_panics`.
+- Skipping the `DownsampleGrad` decoder check in `HNetShape::init` failed
+  `scale_kept_ste_with_decoder_panics` and
+  `smooth_downsampled_with_decoder_panics`.
+- Emitting a decoder scope in `HNetShape::muon_plan` when `decoder` is `None`
+  failed `decoderless_bidi_hnet_plan_fits_the_model`.
+- Passing `None` instead of `pad_bs.clone()` to `stage.encoder.forward` in
+  `HNet::forward_main_from` failed
+  `a_decoderless_hnet_runs_bidirectional_blocks_through_forward_main`.
+- Removing the `has_decoders()` guards in `forward_with_forced_pos` and
+  `step_with_forced_stage0` failed `forward_on_decoderless_hnet_panics` and
+  `step_on_decoderless_hnet_panics`.
 

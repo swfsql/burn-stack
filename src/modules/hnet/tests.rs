@@ -23,7 +23,7 @@ fn shape_with_mode(n_stages: usize, mode: RoutingMode) -> HNetShape {
     let stack = || NetworkShape::new(2);
     HNetShape::new(
         (0..n_stages)
-            .map(|_| HNetStageShape::new(stack(), stack()).with_routing_mode(mode))
+            .map(|_| HNetStageShape::with_stacks(stack(), stack()).with_routing_mode(mode))
             .collect(),
         stack(),
     )
@@ -39,10 +39,12 @@ fn shape(n_stages: usize) -> HNetShape {
 /// encoder-to-decoder residual path (zero at init).
 fn redraw_residuals(stages: &mut [HNetStage<RefBlock>]) {
     for stage in stages {
-        stage.residual_proj.weight = stage.residual_proj.weight.clone().map(|w| {
-            Tensor::random(w.shape(), Distribution::Normal(0.0, 0.3), &w.device())
-                .set_require_grad(w.is_require_grad())
-        });
+        if let Some(proj) = &mut stage.residual_proj {
+            proj.weight = proj.weight.clone().map(|w| {
+                Tensor::random(w.shape(), Distribution::Normal(0.0, 0.3), &w.device())
+                    .set_require_grad(w.is_require_grad())
+            });
+        }
     }
 }
 
@@ -1004,23 +1006,36 @@ fn force_end_on_start_matches_prime_then_steps() {
     }
 }
 
-/// Default stage and vocab shapes select `Start` mode, `Cosine` router and
-/// leave `learnable_init_smooth`, `force_last` and `force_end_on_start` off.
+/// Default stage and vocab shapes select `Start` mode, `Cosine` router,
+/// `DownsampleGrad::None`, and leave `learnable_init_smooth`, `force_last`
+/// and `force_end_on_start` off.
 #[test]
 fn shape_defaults_keep_start_mode_and_flags_off() {
     let stack = NetworkShape::new(2);
-    let stage = HNetStageShape::new(stack.clone(), stack.clone());
+    let enc_only = HNetStageShape::new(stack.clone());
+    assert!(enc_only.decoder.is_none());
+    assert_eq!(enc_only.routing_mode, RoutingMode::Start);
+    assert_eq!(enc_only.router_kind, RouterKind::Cosine);
+    assert_eq!(enc_only.downsample_grad, DownsampleGrad::None);
+    assert!(!enc_only.learnable_init_smooth);
+    assert!(!enc_only.force_last);
+
+    let stage = HNetStageShape::with_stacks(stack.clone(), stack.clone());
+    assert!(stage.decoder.is_some());
     assert_eq!(stage.routing_mode, RoutingMode::Start);
     assert_eq!(stage.router_kind, RouterKind::Cosine);
+    assert_eq!(stage.downsample_grad, DownsampleGrad::None);
     assert!(!stage.learnable_init_smooth);
     assert!(!stage.force_last);
     let vocab = HNetVocabShape::new(HNetShape::new(vec![stage.clone()], stack), 11);
     assert!(!vocab.force_end_on_start);
 
-    // Serializable round-trip: both default `Cosine` and `Predictor` persist.
+    // Serializable round-trip: `decoder`, `RouterKind` and `DownsampleGrad` persist.
     let default_json = burn::config::config_to_json(&stage);
     let default_rt = HNetStageShape::load_binary(default_json.as_bytes()).unwrap();
+    assert!(default_rt.decoder.is_some());
     assert_eq!(default_rt.router_kind, RouterKind::Cosine);
+    assert_eq!(default_rt.downsample_grad, DownsampleGrad::None);
 
     let pred_stage = stage
         .with_routing_mode(RoutingMode::End)
@@ -1028,6 +1043,14 @@ fn shape_defaults_keep_start_mode_and_flags_off() {
     let pred_json = burn::config::config_to_json(&pred_stage);
     let pred_rt = HNetStageShape::load_binary(pred_json.as_bytes()).unwrap();
     assert_eq!(pred_rt.router_kind, RouterKind::Predictor);
+
+    for grad in [DownsampleGrad::None, DownsampleGrad::ScaleKeptSte, DownsampleGrad::SmoothDownsampled] {
+        let dg_stage = enc_only.clone().with_downsample_grad(grad);
+        let dg_json = burn::config::config_to_json(&dg_stage);
+        let dg_rt = HNetStageShape::load_binary(dg_json.as_bytes()).unwrap();
+        assert!(dg_rt.decoder.is_none());
+        assert_eq!(dg_rt.downsample_grad, grad);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1040,7 +1063,11 @@ fn shape_with_routers(stages: &[(RoutingMode, RouterKind)]) -> HNetShape {
     HNetShape::new(
         stages
             .iter()
-            .map(|&(mode, kind)| HNetStageShape::new(stack(), stack()).with_routing_mode(mode).with_router_kind(kind))
+            .map(|&(mode, kind)| {
+                HNetStageShape::with_stacks(stack(), stack())
+                    .with_routing_mode(mode)
+                    .with_router_kind(kind)
+            })
             .collect(),
         stack(),
     )
@@ -1545,4 +1572,620 @@ fn muon_plan_keeps_predictor_router_on_fallback() {
     assert!(line("stages.0.router.Cosine.k_proj.weight").ends_with("fallback"));
     assert!(line("stages.1.router.Predictor.proj.weight").ends_with("fallback"));
     assert!(line("stages.1.router.Predictor.proj.bias").ends_with("fallback"));
+}
+
+// ---------------------------------------------------------------------------
+// Optional stage decoder, forward_main and DownsampleGrad
+// ---------------------------------------------------------------------------
+
+/// Build a decoder-less `HNetShape` with per-stage `(RoutingMode, RouterKind,
+/// DownsampleGrad)` settings. Two layers per stack.
+fn decoderless_shape(stages: &[(RoutingMode, RouterKind, DownsampleGrad)]) -> HNetShape {
+    let stack = || NetworkShape::new(2);
+    HNetShape::new(
+        stages
+            .iter()
+            .map(|&(mode, kind, grad)| {
+                HNetStageShape::new(stack())
+                    .with_routing_mode(mode)
+                    .with_router_kind(kind)
+                    .with_downsample_grad(grad)
+            })
+            .collect(),
+        stack(),
+    )
+    .with_smooth_scan_block(4)
+}
+
+#[test]
+#[should_panic(expected = "all H-Net stages must either have a decoder or omit it")]
+fn mixed_decoder_presence_some_then_none_panics() {
+    let device = test_device();
+    let stack = || NetworkShape::new(1);
+    let shape = HNetShape::new(
+        vec![HNetStageShape::with_stacks(stack(), stack()), HNetStageShape::new(stack())],
+        stack(),
+    );
+    let blocks = [RefBlockConfig::new(6), RefBlockConfig::new(6)];
+    let _ = shape.init(&blocks, &RefBlockConfig::new(6), &device);
+}
+
+#[test]
+#[should_panic(expected = "all H-Net stages must either have a decoder or omit it")]
+fn mixed_decoder_presence_none_then_some_panics() {
+    let device = test_device();
+    let stack = || NetworkShape::new(1);
+    let shape = HNetShape::new(
+        vec![HNetStageShape::new(stack()), HNetStageShape::with_stacks(stack(), stack())],
+        stack(),
+    );
+    let blocks = [RefBlockConfig::new(6), RefBlockConfig::new(6)];
+    let _ = shape.init(&blocks, &RefBlockConfig::new(6), &device);
+}
+
+#[test]
+#[should_panic(expected = "decoder-less stage")]
+fn scale_kept_ste_with_decoder_panics() {
+    let device = test_device();
+    let stack = || NetworkShape::new(1);
+    let stage = HNetStageShape::with_stacks(stack(), stack())
+        .with_downsample_grad(DownsampleGrad::ScaleKeptSte);
+    let shape = HNetShape::new(vec![stage], stack());
+    let _ = shape.init(&[RefBlockConfig::new(6)], &RefBlockConfig::new(6), &device);
+}
+
+#[test]
+#[should_panic(expected = "decoder-less stage")]
+fn smooth_downsampled_with_decoder_panics() {
+    let device = test_device();
+    let stack = || NetworkShape::new(1);
+    let stage = HNetStageShape::with_stacks(stack(), stack())
+        .with_downsample_grad(DownsampleGrad::SmoothDownsampled);
+    let shape = HNetShape::new(vec![stage], stack());
+    let _ = shape.init(&[RefBlockConfig::new(6)], &RefBlockConfig::new(6), &device);
+}
+
+/// Decoder-less stages allocate no decoder stacks, decoder norms or residual
+/// projections. They hold empty decoder caches, count only encoder and main
+/// residual branches, and omit absent decoders from the Muon plan.
+#[test]
+fn decoderless_stage_omits_decoder_weights_caches_and_muon_entries() {
+    let blocks = [RefBlockConfig::new(6), RefBlockConfig::new(8)];
+    let main = RefBlockConfig::new(10);
+    let mut hnet_shape = decoderless_shape(&[
+        (RoutingMode::End, RouterKind::Cosine, DownsampleGrad::ScaleKeptSte),
+        (RoutingMode::End, RouterKind::Predictor, DownsampleGrad::SmoothDownsampled),
+    ]);
+    hnet_shape.stages[0].learnable_init_smooth = true;
+
+    // 2 layers per encoder, 0 decoder branches, 2 layers in main => depths [2, 4] and 6.
+    assert_eq!(hnet_shape.residual_depths(), (vec![2, 4], 6));
+
+    for device in [test_device(), test_device().autodiff().gradient_checkpointing()] {
+        let net = hnet_shape.init(&blocks, &main, &device);
+        assert!(!net.has_decoders());
+        for stage in &net.stages {
+            assert!(stage.decoder.is_none());
+            assert!(stage.decoder_norm.is_none());
+            assert!(stage.residual_proj.is_none());
+        }
+
+        let caches = net.zero_caches(2, &device);
+        for stage_cache in &caches.stages {
+            assert!(stage_cache.decoder.is_empty());
+        }
+        // Stage 0 (Cosine): 2 enc + 2 router + 1 smooth + 0 dec = 5.
+        // Stage 1 (Predictor): 2 enc + 0 router + 1 smooth + 0 dec = 3.
+        // Main: 2. Total = 10.
+        assert_cache_detach(caches, 10, &device, "decoder-less zero_caches");
+    }
+
+    #[cfg(feature = "optim")]
+    {
+        let device = test_device();
+        let net = hnet_shape.init(&blocks, &main, &device);
+        let plan = hnet_shape.muon_plan(&blocks, &main);
+        let report = plan.describe(&net);
+        assert!(!report.contains(".decoder."), "unexpected decoder entry in:\n{report}");
+        assert!(!report.contains("decoder_norm"), "unexpected decoder_norm entry in:\n{report}");
+        assert!(!report.contains("residual_proj"), "unexpected residual_proj entry in:\n{report}");
+        let line = |path: &str| {
+            report
+                .lines()
+                .find(|l| l.contains(path))
+                .unwrap_or_else(|| panic!("no line for {path} in\n{report}"))
+                .to_string()
+        };
+        assert!(line("stages.0.encoder.real_layers.0.block.in_proj.weight").ends_with("muon[all:6]"));
+        assert!(line("stages.1.encoder.real_layers.0.block.in_proj.weight").ends_with("muon[all:8]"));
+        assert!(line("main.layers.real_layers.0.block.in_proj.weight").ends_with("muon[all:10]"));
+        assert!(line("stages.0.init_smooth").ends_with("fallback"));
+        assert!(line("stages.0.router.Cosine.q_proj.weight").ends_with("fallback"));
+        assert!(line("stages.1.router.Predictor.proj.weight").ends_with("fallback"));
+        assert!(line("stages.1.router.Predictor.proj.bias").ends_with("fallback"));
+    }
+}
+
+#[test]
+#[should_panic(expected = "HNet::forward requires a decoder")]
+fn forward_on_decoderless_hnet_panics() {
+    let device = test_device();
+    let hnet_shape = decoderless_shape(&[(RoutingMode::End, RouterKind::Cosine, DownsampleGrad::None)]);
+    let net = hnet_shape.init(&[RefBlockConfig::new(6)], &RefBlockConfig::new(8), &device);
+    let _ = net.forward(randn([2, 5, 6], &device), None, ((), ()), None);
+}
+
+#[test]
+#[should_panic(expected = "HNet::step requires a decoder")]
+fn step_on_decoderless_hnet_panics() {
+    let device = test_device();
+    let hnet_shape = decoderless_shape(&[(RoutingMode::End, RouterKind::Cosine, DownsampleGrad::None)]);
+    let net = hnet_shape.init(&[RefBlockConfig::new(6)], &RefBlockConfig::new(8), &device);
+    let _ = net.step(randn([2, 6], &device), None, StepMode::Masked);
+}
+
+/// Real chunk count per row from an optional inner right-padding mask.
+fn real_counts(pad_bk: Option<&Tensor<2, Bool>>, batch: usize, len: usize) -> Vec<usize> {
+    match pad_bk {
+        None => vec![len; batch],
+        Some(pad) => {
+            let flags = bools(pad.clone());
+            (0..batch)
+                .map(|b| flags[b * len..(b + 1) * len].iter().filter(|&&p| !p).count())
+                .collect()
+        }
+    }
+}
+
+/// Assert that padded rows in `forward_main` match each row run alone on
+/// real main-stack outputs, caches and stage-0 routing.
+fn assert_forward_main_padded_rows_isolated(
+    net: &Net,
+    x: &Tensor<3>,
+    lens: &[usize],
+    warm: Option<HNetCaches<RefBlock, RefBlock>>,
+    label: &str,
+) {
+    let [batch, seq, _] = x.dims();
+    let device = x.device();
+    let pad_bs = right_pad(lens, seq, &device);
+    let (y_pad, pad_main, c_pad, r_pad) = net.forward_main(x.clone(), warm.clone(), ((), ()), Some(pad_bs));
+    let [_, k_main, d_main] = y_pad.dims();
+    assert_eq!(d_main, net.main.width(), "{label}: main output width");
+    let counts = real_counts(pad_main.as_ref(), batch, k_main);
+    let zero_caches = net.zero_caches(batch, &device);
+
+    let row_cache = |c: HNetCaches<RefBlock, RefBlock>, b: usize| {
+        let idx = Tensor::<1, Int>::from_data([b as i64], &device);
+        cache::gather_rows(c, &idx)
+    };
+
+    for (b, &len) in lens.iter().enumerate() {
+        let warm_b = warm.as_ref().map(|w| row_cache(w.clone(), b));
+        if len == 0 {
+            assert_eq!(counts[b], 0, "{label}: empty row {b} must have 0 main chunks");
+            let base = warm_b.unwrap_or_else(|| row_cache(zero_caches.clone(), b));
+            assert!(cache_diff(row_cache(c_pad.clone(), b), base) < dtype_tol(TOL), "{label}: empty row {b} cache");
+            continue;
+        }
+        let x_b = x.clone().narrow(0, b, 1).narrow(1, 0, len);
+        let (y_b, pad_b, c_b, r_b) = net.forward_main(x_b, warm_b, ((), ()), None);
+        let [_, k_b, _] = y_b.dims();
+        let real_b = real_counts(pad_b.as_ref(), 1, k_b)[0];
+        assert_eq!(counts[b], real_b, "{label}: row {b} main chunk count");
+        if real_b > 0 {
+            let y_got = y_pad.clone().narrow(0, b, 1).narrow(1, 0, real_b);
+            let y_want = y_b.narrow(1, 0, real_b);
+            assert!(max_rel_diff(y_want, y_got) < dtype_tol(TOL), "{label}: row {b} outputs");
+        }
+        assert!(cache_diff(row_cache(c_pad.clone(), b), c_b) < dtype_tol(TOL), "{label}: row {b} caches");
+        if !r_pad.is_empty() {
+            let p_got = r_pad[0].prob_bs.clone().narrow(0, b, 1).narrow(1, 0, len);
+            assert!(max_rel_diff(r_b[0].prob_bs.clone(), p_got) < dtype_tol(TOL), "{label}: row {b} probs");
+            let k_got = bools(r_pad[0].kept_bs.clone().narrow(0, b, 1).narrow(1, 0, len));
+            assert_eq!(k_got, bools(r_b[0].kept_bs.clone()), "{label}: row {b} kept mask");
+        }
+    }
+}
+
+/// `HNet::forward_main` runs on 0-stage, 1-stage and 2-stage decoder-less
+/// H-Nets, returns full `main.width()`, matches explicit `zero_caches`,
+/// splits cleanly into windows through the cache, and isolates padded rows.
+#[test]
+fn forward_main_runs_single_and_multi_stage_decoderless_hnet() {
+    let device = test_device();
+
+    // 0-stage H-Net (main stack alone): `forward_main` matches `forward` and
+    // preserves input right padding.
+    let zero_stage_shape = decoderless_shape(&[]);
+    let net0: Net = zero_stage_shape.init::<RefBlockConfig, _>(&[], &RefBlockConfig::new(8), &device);
+    let x0 = randn([2, 6, 8], &device);
+    let pad0 = right_pad(&[6, 3], 6, &device);
+    let (ym0, pm0, cm0, rm0) = net0.forward_main(x0.clone(), None, ((), ()), Some(pad0.clone()));
+    let (yf0, cf0, rf0) = net0.forward(x0, None, ((), ()), Some(pad0.clone()));
+    assert!(rm0.is_empty() && rf0.is_empty());
+    assert_eq!(bools(pm0.expect("0-stage returns pad")), bools(pad0));
+    assert!(max_rel_diff(yf0.clone().narrow(0, 0, 1), ym0.clone().narrow(0, 0, 1)) < dtype_tol(TOL));
+    assert!(
+        max_rel_diff(
+            yf0.narrow(0, 1, 1).narrow(1, 0, 3),
+            ym0.narrow(0, 1, 1).narrow(1, 0, 3),
+        ) < dtype_tol(TOL)
+    );
+    assert!(cache_diff(cf0, cm0) < dtype_tol(TOL));
+
+    // 1-stage and 2-stage decoder-less H-Nets (with widening `d_0 < d_1 < d_main`).
+    let cases: [(&str, &[(RoutingMode, RouterKind, DownsampleGrad)], &[usize], usize); 3] = [
+        ("1-stage-start", &[(RoutingMode::Start, RouterKind::Cosine, DownsampleGrad::None)], &[6], 10),
+        ("1-stage-end-pred", &[(RoutingMode::End, RouterKind::Predictor, DownsampleGrad::None)], &[6], 10),
+        (
+            "2-stage-end-mix",
+            &[
+                (RoutingMode::End, RouterKind::Cosine, DownsampleGrad::None),
+                (RoutingMode::End, RouterKind::Predictor, DownsampleGrad::None),
+            ],
+            &[6, 8],
+            12,
+        ),
+    ];
+
+    for (name, stages, widths, main_d) in cases {
+        let shape = decoderless_shape(stages).with_chunk_multiple(1);
+        let blocks: Vec<_> = widths.iter().map(|&d| RefBlockConfig::new(d)).collect();
+        let mut net = shape.init(&blocks, &RefBlockConfig::new(main_d), &device);
+        activate_predictors(&mut net.stages);
+
+        // Single-row windowed carry: two windows match one full `forward_main`.
+        let x1 = randn([1, 12, widths[0]], &device);
+        let (y_all, pad_all, c_all, r_all) = net.forward_main(x1.clone(), None, ((), ()), None);
+        assert_eq!(y_all.dims()[2], main_d, "{name}: full main width");
+        assert!(pad_all.is_none(), "{name}: single unpadded row has no inner padding");
+        assert_eq!(r_all.len(), stages.len());
+        let expected_k: usize = bools(r_all.last().unwrap().kept_bs.clone()).iter().filter(|&&b| b).count();
+        assert_eq!(y_all.dims()[1], expected_k, "{name}: inner sequence length");
+        assert!(expected_k > 0, "{name}: test needs active chunks");
+
+        // Explicit `zero_caches` matches `None`.
+        let zero = net.zero_caches(1, &device);
+        let (y_z, pad_z, c_z, _) = net.forward_main(x1.clone(), Some(zero), ((), ()), None);
+        assert!(pad_z.is_none());
+        assert!(max_rel_diff(y_all.clone(), y_z) < dtype_tol(TOL), "{name}: zero_caches outputs");
+        assert!(cache_diff(c_all.clone(), c_z) < dtype_tol(TOL), "{name}: zero_caches final caches");
+
+        let (y_a, _, c_a, _) = net.forward_main(x1.clone().narrow(1, 0, 6), None, ((), ()), None);
+        let (y_b, _, c_b, _) = net.forward_main(x1.narrow(1, 6, 6), Some(c_a), ((), ()), None);
+        let parts: Vec<Tensor<3>> = [y_a, y_b].into_iter().filter(|t| t.dims()[1] > 0).collect();
+        let y_cat = Tensor::cat(parts, 1);
+        assert!(max_rel_diff(y_all, y_cat) < dtype_tol(TOL), "{name}: windowed outputs");
+        assert!(cache_diff(c_all, c_b) < dtype_tol(TOL), "{name}: windowed caches");
+
+        // Padded-row isolation (fresh and warm).
+        let x_pad = randn([3, 11, widths[0]], &device);
+        let (_, _, warm, _) = net.forward_main(randn([3, 4, widths[0]], &device), None, ((), ()), None);
+        assert_forward_main_padded_rows_isolated(&net, &x_pad, &[11, 5, 0], None, &format!("{name} fresh"));
+        assert_forward_main_padded_rows_isolated(&net, &x_pad, &[11, 5, 0], Some(warm), &format!("{name} warm"));
+    }
+}
+
+/// `HNet::forward_main` also runs on a full H-Net (with decoders). Its
+/// routing and encoder/router/main caches match `HNet::forward`, while
+/// decoder caches stay untouched at zero.
+#[test]
+fn forward_main_runs_on_full_hnet_and_skips_decoders() {
+    let device = test_device();
+    let hnet_shape = shape_with_routers(&[
+        (RoutingMode::End, RouterKind::Cosine),
+        (RoutingMode::End, RouterKind::Predictor),
+    ]);
+    let mut full = init_net(&hnet_shape, &[6, 8], 12, &device);
+    activate_predictors(&mut full.stages);
+
+    let x = randn([3, 10, 6], &device);
+    let pad = right_pad(&[10, 5, 0], 10, &device);
+    let zero = full.zero_caches(3, &device);
+
+    let (y_main, pad_main, c_main, r_main) = full.forward_main(x.clone(), None, ((), ()), Some(pad.clone()));
+    let (y_main_z, _, c_main_z, _) = full.forward_main(x.clone(), Some(zero.clone()), ((), ()), Some(pad.clone()));
+    let (_y_full, c_full, r_full) = full.forward(x.clone(), None, ((), ()), Some(pad));
+
+    assert_eq!(y_main.dims()[2], 12, "full H-Net forward_main returns main.width()");
+    assert!(y_main.dims()[1] > 0, "expected active chunks");
+    assert!(pad_main.is_some(), "empty row 2 produces inner padding");
+    assert!(max_rel_diff(y_main.clone(), y_main_z) < dtype_tol(TOL), "zero_caches matches None");
+    assert!(cache_diff(c_main.clone(), c_main_z) < dtype_tol(TOL), "zero_caches cache matches None");
+
+    // Encoder, router and main caches match `HNet::forward`, while decoder caches stay at zero.
+    assert!(cache_diff(c_main.main.clone(), c_full.main) < dtype_tol(TOL), "main caches match forward");
+    for s in 0..full.stages.len() {
+        assert!(cache_diff(c_main.stages[s].encoder.clone(), c_full.stages[s].encoder.clone()) < dtype_tol(TOL));
+        assert!(cache_diff(c_main.stages[s].router.clone(), c_full.stages[s].router.clone()) < dtype_tol(TOL));
+        assert_eq!(c_main.stages[s].decoder.len(), zero.stages[s].decoder.len());
+        assert!(
+            cache_diff(c_main.stages[s].decoder.clone(), zero.stages[s].decoder.clone()) < dtype_tol(TOL),
+            "stage {s} decoder cache must stay untouched",
+        );
+        assert_eq!(bools(r_main[s].kept_bs.clone()), bools(r_full[s].kept_bs.clone()));
+        assert!(max_rel_diff(r_main[s].prob_bs.clone(), r_full[s].prob_bs.clone()) < dtype_tol(TOL));
+    }
+
+    // Build an identical decoder-less H-Net sharing weights: outputs must match bit-for-bit.
+    let mut enc_only = full.clone();
+    for stage in &mut enc_only.stages {
+        stage.decoder = None;
+        stage.decoder_norm = None;
+        stage.residual_proj = None;
+    }
+    let (y_enc, _, _, _) = enc_only.forward_main(x, None, ((), ()), Some(right_pad(&[10, 5, 0], 10, &device)));
+    assert!(max_rel_diff(y_main, y_enc) < dtype_tol(TOL));
+}
+
+/// On a decoder-less H-Net with `force_last`, `forward_main` closes the last
+/// real position of each non-empty row, marks only empty rows as padded in
+/// `pad_main`, and isolates padded rows.
+#[test]
+fn forward_main_force_last_closes_last_real_position_on_padded_batch() {
+    let device = test_device();
+    let mut hnet_shape = decoderless_shape(&[
+        (RoutingMode::End, RouterKind::Predictor, DownsampleGrad::None),
+        (RoutingMode::End, RouterKind::Predictor, DownsampleGrad::None),
+    ]);
+    for stage in &mut hnet_shape.stages {
+        stage.force_last = true;
+    }
+
+    // Zero-init predictors keep only the forced last real position per non-empty row.
+    let zero_pred = hnet_shape.init(&[RefBlockConfig::new(6), RefBlockConfig::new(8)], &RefBlockConfig::new(10), &device);
+    let x_pad = randn([4, 7, 6], &device);
+    let pad = right_pad(&[7, 3, 1, 0], 7, &device);
+    let (y_main, pad_main, _, routing) = zero_pred.forward_main(x_pad, None, ((), ()), Some(pad));
+    assert_eq!(y_main.dims(), [4, 1, 10]);
+    assert_eq!(bools(pad_main.expect("row 3 is empty")), vec![false, false, false, true]);
+
+    let mut want_kept0 = vec![false; 4 * 7];
+    want_kept0[6] = true;
+    want_kept0[7 + 2] = true;
+    want_kept0[14] = true;
+    assert_eq!(bools(routing[0].kept_bs.clone()), want_kept0);
+    assert_eq!(bools(routing[1].kept_bs.clone()), vec![true, true, true, false]);
+
+    // Active mixed [Cosine, Predictor] with `force_last` preserves padded-row isolation.
+    let mut active_shape = decoderless_shape(&[
+        (RoutingMode::End, RouterKind::Cosine, DownsampleGrad::None),
+        (RoutingMode::End, RouterKind::Predictor, DownsampleGrad::None),
+    ]);
+    for stage in &mut active_shape.stages {
+        stage.force_last = true;
+    }
+    let mut active = active_shape.init(
+        &[RefBlockConfig::new(6), RefBlockConfig::new(8)],
+        &RefBlockConfig::new(10),
+        &device,
+    );
+    activate_predictors(&mut active.stages);
+    let x_iso = randn([3, 9, 6], &device);
+    assert_forward_main_padded_rows_isolated(&active, &x_iso, &[9, 4, 0], None, "decoderless force_last");
+}
+
+/// When any stage keeps zero positions, `HNet::forward_main` returns a
+/// zero-length main sequence `[batch, 0, d_main]` with `pad = None`, reports
+/// inner stages absent and leaves skipped caches unchanged.
+#[test]
+fn forward_main_zero_chunk_skip_returns_zero_length_sequence() {
+    let device = test_device();
+
+    // Case 1: stage 0 keeps zero positions (zero-init Predictor).
+    let shape0 = decoderless_shape(&[
+        (RoutingMode::End, RouterKind::Predictor, DownsampleGrad::None),
+        (RoutingMode::End, RouterKind::Predictor, DownsampleGrad::None),
+    ]);
+    let net0 = shape0.init(&[RefBlockConfig::new(6), RefBlockConfig::new(8)], &RefBlockConfig::new(10), &device);
+    let zero0 = net0.zero_caches(2, &device);
+    let (y0, pad0, c0, r0) = net0.forward_main(randn([2, 5, 6], &device), None, ((), ()), None);
+    assert_eq!(y0.dims(), [2, 0, 10]);
+    assert!(pad0.is_none());
+    assert!(bools(r0[0].kept_bs.clone()).iter().all(|&b| !b));
+    assert!(bools(r0[1].pad_bs.clone().expect("stage 1 absent")).iter().all(|&b| b));
+    assert!(cache_diff(c0.stages[1].clone(), zero0.stages[1].clone()) < dtype_tol(TOL));
+    assert!(cache_diff(c0.main, zero0.main) < dtype_tol(TOL));
+
+    // Case 2: stage 0 keeps chunks (`Start` + `Cosine`), stage 1 keeps zero (zero-init `Predictor`).
+    let shape1 = decoderless_shape(&[
+        (RoutingMode::Start, RouterKind::Cosine, DownsampleGrad::None),
+        (RoutingMode::End, RouterKind::Predictor, DownsampleGrad::None),
+    ]);
+    let net1 = shape1.init(&[RefBlockConfig::new(6), RefBlockConfig::new(8)], &RefBlockConfig::new(10), &device);
+    let zero1 = net1.zero_caches(2, &device);
+    let (y1, pad1, c1, r1) = net1.forward_main(randn([2, 6, 6], &device), None, ((), ()), None);
+    assert_eq!(y1.dims(), [2, 0, 10]);
+    assert!(pad1.is_none());
+    assert!(bools(r1[0].kept_bs.clone()).iter().any(|&b| b));
+    assert!(bools(r1[1].kept_bs.clone()).iter().all(|&b| !b));
+    assert!(cache_diff(c1.main, zero1.main) < dtype_tol(TOL));
+}
+
+/// Mask out padded positions of `y_bkd` before a sum loss so padded slots
+/// contribute zero gradient.
+fn masked_main_loss(y_bkd: Tensor<3>, pad_bk: Option<&Tensor<2, Bool>>, w_bkd: Tensor<3>) -> Tensor<1> {
+    let prod = y_bkd * w_bkd;
+    let prod = match pad_bk {
+        Some(pad) => {
+            let [batch, k, d] = prod.dims();
+            prod.mask_fill(pad.clone().unsqueeze_dim::<3>(2).expand([batch, k, d]), 0.0)
+        }
+        None => prod,
+    };
+    prod.sum()
+}
+
+/// Max absolute value of a named parameter's gradient, or `None` when absent.
+fn grad_max_abs(net: &Net, grads: &Gradients, needle: &str) -> Option<f32> {
+    let (_, grad) = param_grads(net, grads)
+        .into_iter()
+        .find(|(path, _)| path.contains(needle))
+        .unwrap_or_else(|| panic!("no parameter matching `{needle}`"));
+    grad.map(|g| g.abs().max().into_scalar::<f32>())
+}
+
+/// With `DownsampleGrad::None`, task loss on `forward_main` sends no gradient
+/// to any stage router while still differentiating encoders and main stack.
+#[test]
+fn downsample_grad_none_sends_no_task_gradient_to_router() {
+    let device = test_device().autodiff();
+    let shape = decoderless_shape(&[
+        (RoutingMode::End, RouterKind::Cosine, DownsampleGrad::None),
+        (RoutingMode::End, RouterKind::Predictor, DownsampleGrad::None),
+    ]);
+    let mut net = shape.init(&[RefBlockConfig::new(6), RefBlockConfig::new(8)], &RefBlockConfig::new(10), &device);
+    activate_predictors(&mut net.stages);
+
+    let x = randn([2, 12, 6], &device);
+    let (y_main, pad_main, _, _) = net.forward_main(x, None, ((), ()), None);
+    let [b, k, d] = y_main.dims();
+    assert!(k > 0, "expected active chunks");
+    let grads = masked_main_loss(y_main, pad_main.as_ref(), randn([b, k, d], &device)).backward();
+
+    assert!(grad_max_abs(&net, &grads, "stages.0.router.Cosine.q_proj.weight").is_none());
+    assert!(grad_max_abs(&net, &grads, "stages.0.router.Cosine.k_proj.weight").is_none());
+    assert!(grad_max_abs(&net, &grads, "stages.1.router.Predictor.proj.weight").is_none());
+    assert!(grad_max_abs(&net, &grads, "stages.1.router.Predictor.proj.bias").is_none());
+    assert!(grad_max_abs(&net, &grads, "stages.0.encoder.real_layers.0.block.in_proj.weight").unwrap() > 1e-6);
+    assert!(grad_max_abs(&net, &grads, "main.layers.real_layers.0.block.in_proj.weight").unwrap() > 1e-6);
+}
+
+/// `DownsampleGrad::ScaleKeptSte` keeps the same forward outputs and caches as
+/// `DownsampleGrad::None`, isolates padded rows, and routes non-zero task
+/// gradients to every stage router of a multi-stage decoder-less H-Net.
+#[test]
+fn downsample_grad_scale_kept_ste_routes_task_gradients_to_every_stage_router() {
+    let device = test_device().autodiff();
+    let shape = decoderless_shape(&[
+        (RoutingMode::End, RouterKind::Cosine, DownsampleGrad::ScaleKeptSte),
+        (RoutingMode::End, RouterKind::Predictor, DownsampleGrad::ScaleKeptSte),
+    ]);
+    let mut net = shape.init(&[RefBlockConfig::new(6), RefBlockConfig::new(8)], &RefBlockConfig::new(10), &device);
+    activate_predictors(&mut net.stages);
+
+    let mut plain = net.clone();
+    for stage in &mut plain.stages {
+        stage.downsample_grad = DownsampleGrad::None;
+    }
+
+    let x = randn([2, 12, 6], &device);
+    let (y_ste, pad_ste, c_ste, _) = net.forward_main(x.clone(), None, ((), ()), None);
+    let (y_plain, _, c_plain, _) = plain.forward_main(x, None, ((), ()), None);
+    let [b, k, d] = y_ste.dims();
+    assert!(k > 0, "expected active chunks");
+
+    // Forward value of `STE(P_k)` is 1.0, so outputs and caches match `None`.
+    assert!(max_rel_diff(y_plain, y_ste.clone()) < dtype_tol(TOL), "STE forward matches None");
+    assert!(cache_diff(c_plain, c_ste) < dtype_tol(TOL), "STE caches match None");
+
+    // Task loss alone reaches every stage router.
+    let grads = masked_main_loss(y_ste, pad_ste.as_ref(), randn([b, k, d], &device)).backward();
+    for path in [
+        "stages.0.router.Cosine.q_proj.weight",
+        "stages.0.router.Cosine.k_proj.weight",
+        "stages.1.router.Predictor.proj.weight",
+        "stages.1.router.Predictor.proj.bias",
+        "stages.0.encoder.real_layers.0.block.in_proj.weight",
+        "stages.1.encoder.real_layers.0.block.in_proj.weight",
+        "main.layers.real_layers.0.block.in_proj.weight",
+    ] {
+        let g = grad_max_abs(&net, &grads, path)
+            .unwrap_or_else(|| panic!("ScaleKeptSte: `{path}` got no gradient"));
+        assert!(g > dtype_tol(1e-6), "ScaleKeptSte: `{path}` gradient too small ({g})");
+    }
+
+    // Padded-row isolation holds under `ScaleKeptSte`.
+    let x_pad = randn([3, 10, 6], &device);
+    assert_forward_main_padded_rows_isolated(&net, &x_pad, &[10, 4, 0], None, "ScaleKeptSte");
+}
+
+/// `DownsampleGrad::SmoothDownsampled` runs chunked EMA smoothing on the
+/// downward path. It routes non-zero task gradients to every stage router and
+/// `init_smooth`, carries `smooth_bd` across windows, isolates padded rows,
+/// and skips cleanly on zero chunks.
+#[test]
+fn downsample_grad_smooth_downsampled_routes_task_gradients_and_carries_state() {
+    let device = test_device().autodiff();
+    let mut shape = decoderless_shape(&[
+        (RoutingMode::End, RouterKind::Cosine, DownsampleGrad::SmoothDownsampled),
+        (RoutingMode::End, RouterKind::Predictor, DownsampleGrad::SmoothDownsampled),
+    ])
+    .with_chunk_multiple(1);
+    shape.stages[0].learnable_init_smooth = true;
+    let mut net = shape.init(&[RefBlockConfig::new(6), RefBlockConfig::new(8)], &RefBlockConfig::new(10), &device);
+    activate_predictors(&mut net.stages);
+
+    let mut plain = net.clone();
+    for stage in &mut plain.stages {
+        stage.downsample_grad = DownsampleGrad::None;
+    }
+
+    let x = randn([2, 12, 6], &device);
+    let (y_sm, pad_sm, _, _) = net.forward_main(x.clone(), None, ((), ()), None);
+    let (y_plain, _, _, _) = plain.forward_main(x.clone(), None, ((), ()), None);
+    let [b, k, d] = y_sm.dims();
+    assert!(k > 0, "expected active chunks");
+    if y_plain.dims() == y_sm.dims() {
+        assert!(
+            max_rel_diff(y_plain, y_sm.clone()) > dtype_tol(1e-3),
+            "SmoothDownsampled must change the downsampled representations",
+        );
+    }
+
+    // On a 1-stage H-Net, routing is identical so output shapes always match
+    // and `SmoothDownsampled` visibly changes `y_main`.
+    let one_shape = decoderless_shape(&[(RoutingMode::End, RouterKind::Cosine, DownsampleGrad::SmoothDownsampled)]);
+    let one_sm = one_shape.init(&[RefBlockConfig::new(6)], &RefBlockConfig::new(10), &device);
+    let mut one_plain = one_sm.clone();
+    one_plain.stages[0].downsample_grad = DownsampleGrad::None;
+    let (y1_sm, _, _, _) = one_sm.forward_main(x.clone(), None, ((), ()), None);
+    let (y1_plain, _, _, _) = one_plain.forward_main(x, None, ((), ()), None);
+    assert_eq!(y1_sm.dims(), y1_plain.dims());
+    assert!(
+        max_rel_diff(y1_plain, y1_sm) > dtype_tol(1e-3),
+        "1-stage SmoothDownsampled must change the downsampled representations",
+    );
+
+    // Task loss alone reaches every stage router and learnable `init_smooth`.
+    let grads = masked_main_loss(y_sm, pad_sm.as_ref(), randn([b, k, d], &device)).backward();
+    for path in [
+        "stages.0.router.Cosine.q_proj.weight",
+        "stages.0.router.Cosine.k_proj.weight",
+        "stages.0.init_smooth",
+        "stages.1.router.Predictor.proj.weight",
+        "stages.1.router.Predictor.proj.bias",
+        "stages.0.encoder.real_layers.0.block.in_proj.weight",
+        "stages.1.encoder.real_layers.0.block.in_proj.weight",
+        "main.layers.real_layers.0.block.in_proj.weight",
+    ] {
+        let g = grad_max_abs(&net, &grads, path)
+            .unwrap_or_else(|| panic!("SmoothDownsampled: `{path}` got no gradient"));
+        assert!(g > dtype_tol(1e-6), "SmoothDownsampled: `{path}` gradient too small ({g})");
+    }
+
+    // Windowed cache carry matches a single `forward_main` (proves `smooth_bd` carry).
+    let x1 = randn([1, 12, 6], &device);
+    let (y_all, _, c_all, _) = net.forward_main(x1.clone(), None, ((), ()), None);
+    let (y_a, _, c_a, _) = net.forward_main(x1.clone().narrow(1, 0, 6), None, ((), ()), None);
+    let (y_b, _, c_b, _) = net.forward_main(x1.narrow(1, 6, 6), Some(c_a), ((), ()), None);
+    let parts: Vec<Tensor<3>> = [y_a, y_b].into_iter().filter(|t| t.dims()[1] > 0).collect();
+    assert!(max_rel_diff(y_all, Tensor::cat(parts, 1)) < dtype_tol(TOL), "SmoothDownsampled windowed outputs");
+    assert!(cache_diff(c_all, c_b) < dtype_tol(TOL), "SmoothDownsampled windowed caches");
+
+    // Padded-row isolation (fresh and warm).
+    let x_pad = randn([3, 10, 6], &device);
+    let (_, _, warm, _) = net.forward_main(randn([3, 4, 6], &device), None, ((), ()), None);
+    assert_forward_main_padded_rows_isolated(&net, &x_pad, &[10, 4, 0], None, "SmoothDownsampled fresh");
+    assert_forward_main_padded_rows_isolated(&net, &x_pad, &[10, 4, 0], Some(warm), "SmoothDownsampled warm");
+
+    // Zero-chunk skip under `SmoothDownsampled` preserves `smooth_bd` and returns `[batch, 0, d_main]`.
+    let zero_shape = decoderless_shape(&[(RoutingMode::End, RouterKind::Predictor, DownsampleGrad::SmoothDownsampled)]);
+    let zero_net = zero_shape.init(&[RefBlockConfig::new(6)], &RefBlockConfig::new(10), &device);
+    let zero_c = zero_net.zero_caches(2, &device);
+    let (y_z, pad_z, c_z, _) = zero_net.forward_main(randn([2, 5, 6], &device), None, ((), ()), None);
+    assert_eq!(y_z.dims(), [2, 0, 10]);
+    assert!(pad_z.is_none());
+    assert!(max_rel_diff(c_z.stages[0].smooth_bd.clone(), zero_c.stages[0].smooth_bd.clone()) < dtype_tol(TOL));
 }
