@@ -5,12 +5,17 @@ The issues and specs of this repo are markdown files in `.scratch/`.
 ## Conventions
 
 - Each feature has one directory: `.scratch/<feature-slug>/`.
-- The spec is `.scratch/<feature-slug>/spec.md`.
+- The spec is `.scratch/<feature-slug>/spec.md`. It has no `Status:` line.
 - Each implementation issue is one file:
   `.scratch/<feature-slug>/issues/<NN>-<slug>.md`. The numbers start at `01`.
   Do not put all the tickets in one file.
 - A `Status:` line near the top of each issue file records its triage state.
   `triage-labels.md` gives the role strings.
+- Every `ready-for-agent` ticket (from `/to-tickets` or `/triage`) includes the
+  applicable sections of `../burn-mamba/docs/agents/agent-brief.md`.
+- Large third-party research clones live in `tmp/<feature-slug>/` with a
+  `.discard` tag. Keep only small cited artifacts in
+  `.scratch/<feature-slug>/downloads/`.
 - Comments and the conversation history go at the bottom of the file, below a
   `## Comments` heading.
 - An issue file has no line that says that an AI wrote a part of it. This rule

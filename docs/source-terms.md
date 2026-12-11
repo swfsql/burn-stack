@@ -95,10 +95,10 @@ has another concept.
 
 ## Letters
 
-A letter in the Notation table of `CLAUDE.md` can have another meaning in a
-source. A port can bind the letter to the wrong axis or tensor. The port can
-still pass the shape checks when two dimensions have equal sizes. The entries
-that name burn-mamba use a letter of its Notation table.
+A letter in `docs/notation.md` can have another meaning in a source. A port can
+bind the letter to the wrong axis or tensor. The port can still pass the shape
+checks when two dimensions have equal sizes. The entries that name burn-mamba
+use a letter of `../burn-mamba/docs/notation.md`.
 
 | Our letter | Source use | Citation |
 |---|---|---|
