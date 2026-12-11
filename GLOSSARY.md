@@ -31,9 +31,18 @@ A contiguous part of a sequence that a block or an H-Net takes as one unit. A
 chunked scan uses chunks of one fixed length. The router of an H-Net sets the
 length of each chunk.
 
-**Chunk boundary**:
-The position where a chunk starts.
-_Avoid_: boundary (alone)
+**Chunk start**:
+The first position of a chunk.
+_Avoid_: chunk boundary, boundary
+
+**Chunk end**:
+The last position of a chunk.
+_Avoid_: chunk boundary, boundary
+
+**Group**:
+A set of positions that an H-Net pools into one token for its inner H-Net.
+The positions of a group need not be contiguous.
+_Avoid_: chunk (for a non-contiguous set of positions)
 
 ### Blocks and layers
 
@@ -353,10 +362,10 @@ _Avoid_: boundary weight
 
 **H-Net**:
 A model that runs layer stacks at several resolutions. Each stage passes one
-position for each chunk to its inner H-Net.
+token to its inner H-Net for each chunk or group.
 
 **Stage**:
-An encoder, a router and a decoder around an inner H-Net.
+An encoder, a router and an optional decoder around an inner H-Net.
 _Avoid_: level
 
 **Encoder**:
@@ -368,7 +377,12 @@ The layer stack of a stage after its inner H-Net.
 _Avoid_: decoder network
 
 **Router**:
-The part of a stage that decides each chunk boundary.
+The part of a stage that decides each chunk start, each chunk end or each
+group.
+
+**Kept position**:
+The position of a chunk whose encoder output enters the inner H-Net.
+_Avoid_: kept byte, selected token
 
 **Main stack**:
 The innermost layer stack of an H-Net. It runs on the most compressed
