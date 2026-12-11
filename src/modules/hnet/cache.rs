@@ -6,8 +6,8 @@
 //! [`cache_detach`](crate::modules::cache_detach) detaches the whole cache in
 //! one call.
 //!
-//! A `step` runs the inner H-Net only on the rows whose token starts a chunk.
-//! So it needs three things that do not depend on the block family:
+//! A `step` runs the inner H-Net only on the rows whose token is a kept
+//! position. So it needs three things that do not depend on the block family:
 //!
 //! - `select_rows`: per row, the new cache or the old one.
 //! - `gather_rows`: some rows of a cache, as a smaller batch.

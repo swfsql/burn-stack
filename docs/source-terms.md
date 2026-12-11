@@ -63,11 +63,11 @@ The third column gives the closest concept of ours. It is not the same concept.
 |---|---|---|---|
 | "chunking layer" | The routing module plus the downsampler. It is not a **Layer**. | **Router**, **Stage** | `HN/main.tex:97`, `HNM:105` |
 | "dechunking layer" | The smoothing module plus the upsampler. It is not a **Layer**. | **Stage** | `HN/main.tex:100`, `HNM:130` |
-| "downsampler" | It keeps the vectors with `b_t = 1`. It applies the same selection to `p^s`, and this gives `P^{s+1}`. | **Stage**, **Chunk**, the module `hnet::chunk` | `HNM:121`, `HNM:124`, `HNM:125` |
-| "upsampler" | It repeats a vector until the next chunk boundary. Then it scales the vector by `STE(c_t)`. | **Stage**, **Chunk**, the module `hnet::chunk` | `HNM:158`, `HNM:178`, `HNM:191` |
+| "downsampler" | It keeps the vectors with `b_t = 1`. It applies the same selection to `p^s`, and this gives `P^{s+1}`. | **Kept position**, **Stage**, **Chunk**, the module `hnet::chunk` | `HNM:121`, `HNM:124`, `HNM:125` |
+| "upsampler" | It repeats a vector until the next chunk start. Then it scales the vector by `STE(c_t)`. | **Stage**, **Chunk**, the module `hnet::chunk` | `HNM:158`, `HNM:178`, `HNM:191` |
 | "smoothing module" | An EMA over chunks. Its weight `P_t` is the confidence of a chunk. | **Stage**, the function `smooth` | `HNM:136`, `HNM:139`, `HNM:147` |
-| `p_t`, "boundary probability" | The score from cosine similarity. `p_1 = 1.0` forces a chunk boundary at the first position. | **Router**, **Chunk boundary** | `HNM:111`, `HNM:115`, `HNM:117` |
-| `c_t`, "confidence score" | The confidence of the router in its chunk boundary decision. It is `p_t` if `b_t = 1`, and `1 - p_t` otherwise. `STE(c_t)` scales the upsampled vector, and its forward value is 1. | **Router** | `HNM:164`, `HNM:170`, `HNM:178`, `HNM:185`, `HNM:189` |
+| `p_t`, "boundary probability" | The score from cosine similarity. `p_1 = 1.0` forces a chunk start at the first position. | **Router**, **Chunk start**, **Chunk end** | `HNM:111`, `HNM:115`, `HNM:117` |
+| `c_t`, "confidence score" | The confidence of the router in its decision. It is `p_t` if `b_t = 1`, and `1 - p_t` otherwise. `STE(c_t)` scales the upsampled vector, and its forward value is 1. | **Router**, **Kept position** | `HNM:164`, `HNM:170`, `HNM:178`, `HNM:185`, `HNM:189` |
 | "ratio loss" | A loss toward a target compression ratio `N`. | **Router**, `Routing::ratio_loss` | `HNM:201`, `HNM:204`, `HNM:206` |
 | "dynamic chunking", "DC" | The chunking and dechunking mechanism. | **Router**, **Chunk** | `HNM:97`, `HNM:103`, `HNM:127`, `HNM:218` |
 | "network normalization", "norm balance" | An RMSNorm at the end of each source network. | **Layer stack**, the norm fields of `HNetStage` and `HNetMain` | `HNM:226`, `HNM:229` |

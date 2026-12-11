@@ -2,20 +2,28 @@
 //!
 //! An H-Net (Hwang, Wang & Gu, *Dynamic Chunking for End-to-End Hierarchical
 //! Sequence Modeling*, 2025) is a U-Net over the sequence axis. Each **stage**
-//! runs a layer stack at the resolution of its input. A learned router
-//! decides where a new chunk starts. The stage keeps only the chunk
-//! boundaries, gives that shorter sequence to its inner H-Net, and expands the
-//! result back:
+//! runs a layer stack at the resolution of its input. A learned router marks
+//! either chunk starts ([`RoutingMode::Start`]) or chunk ends
+//! ([`RoutingMode::End`]). The stage gathers the kept positions (zero-delay
+//! pairing, ADR-0014), gives that shorter sequence to its inner H-Net, and
+//! expands the result back:
 //!
 //! ```text
 //!   x̂ˢ      = Eˢ(xˢ)                                encoder (a stack + RMSNorm)
 //!   pˢ, bˢ  = Router(x̂ˢ)                            pₜ = ½(1 − cos(W_q x̂ₜ₋₁, W_k x̂ₜ)), bₜ = [pₜ > ½]
-//!   xˢ⁺¹    = x̂ˢ[bˢ]                                chunk: keep the chunk boundaries
+//!   xˢ⁺¹    = x̂ˢ[bˢ]                                chunk: gather the kept positions
 //!   ẑˢ⁺¹    = the inner H-Net on xˢ⁺¹               the next stage, or the main stack M
 //!   z̄ₖ      = Pₖ ẑₖ + (1 − Pₖ) z̄ₖ₋₁                 smoothing (EMA over the chunks)
 //!   zₜˢ     = STE(cₜ) · z̄_{upto(t)} + W_r x̂ₜˢ       dechunk: repeat, confidence, residual
 //!   ẑˢ      = Dˢ(zˢ)                                decoder (a stack + RMSNorm)
 //! ```
+//!
+//! - In [`RoutingMode::Start`], a fresh row forces `p₀ = 1` at position 0.
+//!   In [`RoutingMode::End`], a fresh row forces no position 0. Positions
+//!   before the first chunk end read the initial smooth vector `z̄₀` (zeros, or
+//!   a learnable vector when `learnable_init_smooth` is true). Any open chunk
+//!   at the end of a sequence closes only when `force_last` is true in a finite
+//!   `forward`.
 //!
 //! - `cₜ = pₜ` where `bₜ = 1`, else `1 − pₜ`: the confidence of the decision
 //!   at position `t`. `STE(c) = c + sg(1 − c)` is `1` in the forward pass,
@@ -59,11 +67,11 @@
 //!   `forward` reads it to the host once per stage. So a captured step cannot
 //!   contain a `forward`.
 //! - `step` takes one token of each row. The inner H-Net must step only the
-//!   rows whose token starts a chunk. [`StepMode::Masked`] steps it on every
-//!   row and keeps the old inner cache on the other rows. Every call runs the
-//!   same kernels, so a captured step replays it. [`StepMode::Gathered`] reads
-//!   the decisions to the host and steps only the rows whose token starts a
-//!   chunk (no inner work when no token does).
+//!   rows whose token is a kept position. [`StepMode::Masked`] steps it on
+//!   every row and keeps the old inner cache on the other rows. Every call
+//!   runs the same kernels, so a captured step replays it.
+//!   [`StepMode::Gathered`] reads the decisions to the host and steps only the
+//!   rows whose token is a kept position (no inner work when no token is).
 //! - `forward` from any cache equals `step` unrolled from that cache, on the
 //!   outputs, the caches and the gradients. The router and the smoothing keep
 //!   their own state ([`HNetStageCache`](crate::modules::hnet::HNetStageCache)),
@@ -94,7 +102,7 @@ mod tests;
 
 pub use cache::{HNetCaches, HNetStageCache};
 pub use network::HNetVocabNetwork;
-pub use routing::{Router, RouterCache, Routing};
+pub use routing::{Router, RouterCache, Routing, RoutingMode};
 pub use shape::{HNetShape, HNetStageShape, HNetVocabShape};
 
 use crate::modules::{CausalBlock, Layers, RmsNorm};
@@ -108,13 +116,13 @@ use smooth::{smooth, smooth_step};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum StepMode {
     /// Step the inner H-Net on every row, then keep the old inner cache on
-    /// the rows whose token starts no chunk. Every step runs the same
-    /// launches, so a captured step can replay it. This mode saves no compute.
+    /// the rows whose token is not kept. Every step runs the same launches, so
+    /// a captured step can replay it. This mode saves no compute.
     #[default]
     Masked,
     /// Read the decisions to the host, and step the inner H-Net only on the
-    /// rows whose token starts a chunk. When no token does, the inner H-Net
-    /// does not run. This saves the inner compute, but it is not capturable.
+    /// rows whose token is kept. When no token is kept, the inner H-Net does
+    /// not run. This saves the inner compute, but it is not capturable.
     Gathered,
 }
 
@@ -131,6 +139,16 @@ pub struct HNetStage<E: Module> {
     pub encoder_norm: RmsNorm,
     /// The routing module.
     pub router: Router,
+    /// The paired routing mode of this stage ([`RoutingMode`]).
+    #[module(skip)]
+    pub routing_mode: RoutingMode,
+    /// Force `p = 1.0` at the last real position of each non-empty row in a
+    /// finite `forward`.
+    #[module(skip)]
+    pub force_last: bool,
+    /// Optional learnable fresh-row initial smooth vector `z̄₀` (`[d]`), zero
+    /// at init. `None` uses a constant zero carry.
+    pub init_smooth: Option<Param<Tensor<1>>>,
     /// `W_r`: the residual from the encoder output to the decoder input. Zero
     /// at init.
     pub residual_proj: Linear,
@@ -201,10 +219,38 @@ fn confident(up_bsd: Tensor<3>, p_bs: Tensor<2>, b_bs: Tensor<2, Bool>, residual
     up_bsd * ste_bs.unsqueeze_dim(2) + residual_bsd
 }
 
+/// Force `p = 1.0` at the last real (non-padded) position of each non-empty
+/// row of `p_bs`. An empty row (all positions padded) is untouched.
+fn force_last_real(p_bs: Tensor<2>, pad_bs: Option<&Tensor<2, Bool>>) -> Tensor<2> {
+    let [batch, sequence] = p_bs.dims();
+    let device = p_bs.device();
+    let cols_bs = Tensor::<1, Int>::arange(0..sequence as i64, &device)
+        .reshape([1, sequence])
+        .expand([batch, sequence]);
+    let last_bs = match pad_bs {
+        None => cols_bs.equal_elem((sequence - 1) as i64),
+        Some(pad_bs) => {
+            // For an empty row (`len == 0`), `len - 1 == -1` matches no column.
+            let last_col_b1 = pad_bs.clone().bool_not().int().sum_dim(1) - 1;
+            cols_bs.equal(last_col_b1.expand([batch, sequence]))
+        }
+    };
+    p_bs.mask_fill(last_bs, 1.0)
+}
+
 impl<E: Module> HNetStage<E> {
     /// The width of this stage.
     pub fn width(&self) -> usize {
         self.encoder_norm.gamma.dims()[0]
+    }
+
+    /// The fresh-row initial smooth carry `z̄₀` for `batch` rows on `device`.
+    fn initial_smooth(&self, batch: usize, device: &Device) -> Tensor<2> {
+        let d = self.width();
+        match &self.init_smooth {
+            Some(init) => init.val().unsqueeze_dim::<2>(0).expand([batch, d]),
+            None => Tensor::zeros([batch, d], device),
+        }
     }
 }
 
@@ -265,9 +311,9 @@ where
     /// position is unspecified.
     ///
     /// Returns the output, the caches, and one [`Routing`] per stage
-    /// (outermost first). A stage that no token reached (its outer stage
-    /// started no chunk in this call, in any row) reports all of its
-    /// positions absent.
+    /// (outermost first). A stage that no token reached (its outer stage kept
+    /// no position in this call, in any row) reports all of its positions
+    /// absent.
     pub fn forward(
         &self,
         x: Tensor<3>,
@@ -275,11 +321,24 @@ where
         options: (E::Options, M::Options),
         pad: Option<Tensor<2, Bool>>,
     ) -> (Tensor<3>, HNetCaches<E, M>, Vec<Routing>) {
+        self.forward_with_forced_pos(x, caches, options, pad, None)
+    }
+
+    /// [`Self::forward`] with an optional position forced to `p = 1.0` at
+    /// stage 0.
+    pub(crate) fn forward_with_forced_pos(
+        &self,
+        x: Tensor<3>,
+        caches: Option<HNetCaches<E, M>>,
+        options: (E::Options, M::Options),
+        pad: Option<Tensor<2, Bool>>,
+        force_stage0_pos: Option<usize>,
+    ) -> (Tensor<3>, HNetCaches<E, M>, Vec<Routing>) {
         if let Some(caches) = &caches {
             assert_eq!(caches.stages.len(), self.stages.len(), "one cache per stage");
         }
         let mut routing = Vec::with_capacity(self.stages.len());
-        let (y, caches) = self.forward_from(0, x, caches, &options, pad, &mut routing);
+        let (y, caches) = self.forward_from(0, x, caches, &options, pad, force_stage0_pos, &mut routing);
         (y, caches, routing)
     }
 
@@ -293,11 +352,23 @@ where
         caches: Option<HNetCaches<E, M>>,
         mode: StepMode,
     ) -> (Tensor<2>, HNetCaches<E, M>, Vec<Routing>) {
+        self.step_with_forced_stage0(x, caches, mode, false)
+    }
+
+    /// [`Self::step`] with an option to force `p = 1.0` at stage 0 on every
+    /// row.
+    pub(crate) fn step_with_forced_stage0(
+        &self,
+        x: Tensor<2>,
+        caches: Option<HNetCaches<E, M>>,
+        mode: StepMode,
+        force_stage0: bool,
+    ) -> (Tensor<2>, HNetCaches<E, M>, Vec<Routing>) {
         let [batch, _d] = x.dims();
         let caches = caches.unwrap_or_else(|| self.zero_caches(batch, &x.device()));
         assert_eq!(caches.stages.len(), self.stages.len(), "one cache per stage");
         let mut routing = Vec::with_capacity(self.stages.len());
-        let (y, caches) = self.step_from(0, x, caches, mode, &mut routing);
+        let (y, caches) = self.step_from(0, x, caches, mode, force_stage0, &mut routing);
         (y, caches, routing)
     }
 
@@ -316,7 +387,7 @@ where
                 HNetStageCache {
                     encoder: stage.encoder.zero_caches(batch, device),
                     router: RouterCache::zeros(batch, d, device),
-                    smooth_bd: Tensor::zeros([batch, d], device),
+                    smooth_bd: stage.initial_smooth(batch, device),
                     decoder: stage.decoder.zero_caches(batch, device),
                 }
             })
@@ -333,6 +404,7 @@ where
         caches: Option<HNetCaches<E, M>>,
         options: &(E::Options, M::Options),
         pad_bs: Option<Tensor<2, Bool>>,
+        force_pos: Option<usize>,
         routing: &mut Vec<Routing>,
     ) -> (Tensor<3>, HNetCaches<E, M>) {
         let Some(stage) = self.stages.get(s) else {
@@ -352,7 +424,12 @@ where
         };
         let (enc, router, carry_bd, dec) = match head {
             Some(h) => (Some(h.encoder), h.router, h.smooth_bd, Some(h.decoder)),
-            None => (None, RouterCache::zeros(batch, d, &device), Tensor::zeros([batch, d], &device), None),
+            None => (
+                None,
+                RouterCache::zeros(batch, d, &device),
+                stage.initial_smooth(batch, &device),
+                None,
+            ),
         };
 
         // Encode.
@@ -361,27 +438,38 @@ where
         let xh_bsd = stage.encoder_norm.forward(xh_bsd);
         let residual_bsd = stage.residual_proj.forward(xh_bsd.clone());
 
-        // Route. No absent position starts a chunk.
-        let p_bs = stage.router.probs(xh_bsd.clone(), &router);
+        // Route. No absent position is kept.
+        let mut p_bs = stage.router.probs(xh_bsd.clone(), &router, stage.routing_mode);
+        if let Some(pos) = force_pos {
+            let [_batch, sequence] = p_bs.dims();
+            let force_bs = Tensor::<1, Int>::arange(0..sequence as i64, &device)
+                .reshape([1, sequence])
+                .equal_elem(pos as i64)
+                .expand([batch, sequence]);
+            p_bs = p_bs.mask_fill(force_bs, 1.0);
+        }
+        if stage.force_last {
+            p_bs = force_last_real(p_bs, pad_bs.as_ref());
+        }
         let b_bs = p_bs.clone().greater_elem(0.5);
         let b_bs = match &pad_bs {
             Some(pad_bs) => b_bs.bool_and(pad_bs.clone().bool_not()),
             None => b_bs,
         };
-        routing.push(Routing { prob_bs: p_bs.clone(), chunk_boundary_bs: b_bs.clone(), pad_bs: pad_bs.clone() });
+        routing.push(Routing { prob_bs: p_bs.clone(), kept_bs: b_bs.clone(), pad_bs: pad_bs.clone() });
         let router = router.after_positions(xh_bsd.clone(), pad_bs.as_ref());
 
         // Chunk, run the inner H-Net, and smooth. `z_all` is `[carry, z̄…]`.
         let plan = chunk::plan(b_bs.clone(), self.chunk_multiple);
         let (z_all_bkd, rest) = if plan.len == 0 {
-            // No position starts a chunk, so the inner H-Net does not run.
+            // No position is kept, so the inner H-Net does not run.
             let rest = rest.unwrap_or_else(|| self.zero_caches_from(s + 1, batch, &device));
             routing.extend((s + 1..self.stages.len()).map(|_| Routing::absent(batch, &device)));
             (carry_bd.unsqueeze_dim(1), rest)
         } else {
             let x_inner_bkd = chunk::gather_positions(xh_bsd, plan.src_bk.clone());
             let (z_inner_bkd, rest) =
-                self.forward_from(s + 1, x_inner_bkd, rest, options, plan.pad_bk.clone(), routing);
+                self.forward_from(s + 1, x_inner_bkd, rest, options, plan.pad_bk.clone(), None, routing);
             let p_bk = p_bs.clone().gather(1, plan.src_bk.clone());
             let zbar_bkd = smooth(z_inner_bkd, p_bk, plan.pad_bk.clone(), carry_bd.clone(), self.smooth_scan_block);
             (Tensor::cat(vec![carry_bd.unsqueeze_dim(1), zbar_bkd], 1), rest)
@@ -409,6 +497,7 @@ where
         x_bd: Tensor<2>,
         caches: HNetCaches<E, M>,
         mode: StepMode,
+        force_this: bool,
         routing: &mut Vec<Routing>,
     ) -> (Tensor<2>, HNetCaches<E, M>) {
         let Some(stage) = self.stages.get(s) else {
@@ -427,21 +516,25 @@ where
         let residual_bd = stage.residual_proj.forward(xh_bd.clone());
 
         // Route.
-        let p_b = stage.router.step_prob(xh_bd.clone(), &head.router);
+        let mut p_b = stage.router.step_prob(xh_bd.clone(), &head.router, stage.routing_mode);
+        if force_this {
+            let all_b = Tensor::<1, Int>::zeros([batch], &device).equal_elem(0);
+            p_b = p_b.mask_fill(all_b, 1.0);
+        }
         let b_b = p_b.clone().greater_elem(0.5);
         routing.push(Routing {
             prob_bs: p_b.clone().reshape([batch, 1]),
-            chunk_boundary_bs: b_b.clone().reshape([batch, 1]),
+            kept_bs: b_b.clone().reshape([batch, 1]),
             pad_bs: None,
         });
         let router = RouterCache { last_bd: xh_bd.clone(), seen_b: head.router.seen_b.ones_like() };
         let carry_bd = head.smooth_bd;
 
-        // The inner H-Net, on the rows whose token starts a chunk.
+        // The inner H-Net, on the rows whose token is kept.
         let first = routing.len();
         let (z_bd, mut rest) = match mode {
             StepMode::Masked => {
-                let (z_bd, new) = self.step_from(s + 1, xh_bd, rest.clone(), mode, routing);
+                let (z_bd, new) = self.step_from(s + 1, xh_bd, rest.clone(), mode, false, routing);
                 (z_bd, select_rows(rest, new, &b_b))
             }
             StepMode::Gathered => {
@@ -469,14 +562,15 @@ where
                     let x_sub_rd = xh_bd.select(0, idx_r.clone());
                     let rest_sub = gather_rows(rest.clone(), &idx_r);
                     let mut sub_routing = Vec::new();
-                    let (z_sub_rd, rest_sub) = self.step_from(s + 1, x_sub_rd, rest_sub, mode, &mut sub_routing);
+                    let (z_sub_rd, rest_sub) =
+                        self.step_from(s + 1, x_sub_rd, rest_sub, mode, false, &mut sub_routing);
                     routing.extend(sub_routing.into_iter().map(|r| r.merged(&map_b)));
                     let z_bd = Tensor::cat(vec![carry_bd.clone(), z_sub_rd], 0).select(0, map_b.clone());
                     (z_bd, merge_rows(rest, rest_sub, &map_b))
                 }
             }
         };
-        // The token of a row that started no chunk did not reach the stages
+        // The token of a row that was not kept did not reach the stages
         // inward.
         for r in &mut routing[first..] {
             *r = r.clone().reached(&b_b);
@@ -513,20 +607,20 @@ impl Routing {
         let pad_sub = self.pad_bs.unwrap_or_else(|| Tensor::<2>::zeros([rows, sequence], &device).greater_elem(0.5));
         Self {
             prob_bs: merge_f(self.prob_bs, 0.0),
-            chunk_boundary_bs: merge_b(self.chunk_boundary_bs, 0.0),
+            kept_bs: merge_b(self.kept_bs, 0.0),
             pad_bs: Some(merge_b(pad_sub, 1.0)),
         }
     }
 
     /// This routing with every row where `reached_b` is `false` marked absent
-    /// (and starting no chunk).
+    /// (and not kept).
     fn reached(self, reached_b: &Tensor<1, Bool>) -> Self {
         let [batch, sequence] = self.prob_bs.dims();
         let reached_bs = reached_b.clone().reshape([batch, 1]).expand([batch, sequence]);
         let absent_bs = reached_bs.clone().bool_not();
         Self {
             prob_bs: self.prob_bs,
-            chunk_boundary_bs: self.chunk_boundary_bs.bool_and(reached_bs),
+            kept_bs: self.kept_bs.bool_and(reached_bs),
             pad_bs: Some(match self.pad_bs {
                 Some(pad_bs) => pad_bs.bool_or(absent_bs),
                 None => absent_bs,

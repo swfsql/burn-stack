@@ -16,7 +16,7 @@
 //! those and its own. The router (identity), the residual of the dechunking
 //! (zero) and the width vectors (zero) keep their own init.
 
-use crate::modules::hnet::{HNet, HNetMain, HNetStage, HNetVocabNetwork, Router};
+use crate::modules::hnet::{HNet, HNetMain, HNetStage, HNetVocabNetwork, Router, RoutingMode};
 use crate::modules::network::padded_vocab;
 use crate::modules::{BlockConfig, Layers, NetworkShape, RmsNormConfig};
 use crate::utils::InitPolicy;
@@ -25,13 +25,25 @@ use burn::module::Param;
 use burn::nn::{EmbeddingConfig, LinearConfig};
 use burn::prelude::*;
 
-/// The two stacks of one stage.
+/// The two stacks and routing settings of one stage.
 #[derive(Config, Debug)]
 pub struct HNetStageShape {
     /// The encoder stack.
     pub encoder: NetworkShape,
     /// The decoder stack.
     pub decoder: NetworkShape,
+    /// Paired routing mode ([`RoutingMode::Start`] default, or
+    /// [`RoutingMode::End`]).
+    #[config(default = "RoutingMode::Start")]
+    pub routing_mode: RoutingMode,
+    /// Use a learnable zero-initialized vector as the fresh-row initial smooth
+    /// carry `z̄₀` instead of a constant zero vector.
+    #[config(default = false)]
+    pub learnable_init_smooth: bool,
+    /// Force `p = 1.0` at the last real (non-padded) position of each
+    /// non-empty row in a finite `forward`.
+    #[config(default = false)]
+    pub force_last: bool,
 }
 
 /// The block-independent half of an [`HNet`] config.
@@ -124,6 +136,11 @@ impl HNetShape {
                     encoder: init_stack(&shape.encoder, block, depth, &format!("encoder {s}"), device),
                     encoder_norm: RmsNormConfig::new(d).init(device),
                     router: Router::init(d, device),
+                    routing_mode: shape.routing_mode,
+                    force_last: shape.force_last,
+                    init_smooth: shape
+                        .learnable_init_smooth
+                        .then(|| Param::from_tensor(Tensor::zeros([d], device))),
                     residual_proj,
                     decoder: init_stack(&shape.decoder, block, depth, &format!("decoder {s}"), device),
                     decoder_norm: RmsNormConfig::new(d).init(device),
@@ -148,8 +165,8 @@ impl HNetShape {
     /// The [`MuonPlan`](crate::optim::MuonPlan) of the H-Net: the plan of each
     /// stack at its own block config, scoped to that stack
     /// ([`MuonPlan::within`](crate::optim::MuonPlan::within)). The router, the
-    /// residual of the dechunking and the width vectors stay on the fallback
-    /// optimizer.
+    /// initial smooth vector, the residual of the dechunking and the width
+    /// vectors stay on the fallback optimizer.
     #[cfg(feature = "optim")]
     pub fn muon_plan<CE: BlockConfig, CM: BlockConfig>(
         &self,
@@ -188,6 +205,12 @@ pub struct HNetVocabShape {
     /// [`HNetVocabNetwork`]). `0` ⇒ none.
     #[config(default = 0)]
     pub n_start_embeddings: usize,
+    /// Force a chunk end (`p = 1.0`) at stage 0 on the last start embedding
+    /// in [`HNetVocabNetwork::forward_opened`] and
+    /// [`HNetVocabNetwork::prime`]. Requires `n_start_embeddings > 0` and
+    /// stage 0 in [`RoutingMode::End`].
+    #[config(default = false)]
+    pub force_end_on_start: bool,
 }
 
 impl HNetVocabShape {
@@ -199,6 +222,16 @@ impl HNetVocabShape {
         main_block: &CM,
         device: &Device,
     ) -> HNetVocabNetwork<CE::Block, CM::Block> {
+        if self.force_end_on_start {
+            assert!(
+                self.n_start_embeddings > 0,
+                "force_end_on_start requires at least one start embedding",
+            );
+            assert!(
+                self.hnet.stages.first().is_some_and(|s| s.routing_mode == RoutingMode::End),
+                "force_end_on_start requires stage 0 to use RoutingMode::End",
+            );
+        }
         let hnet = self.hnet.init(stage_blocks, main_block, device);
         let d = hnet.width();
         let vocab = padded_vocab(self.vocab_size, self.pad_vocab_size_multiple);
@@ -214,6 +247,7 @@ impl HNetVocabShape {
                 .then(|| head(LinearConfig::new(d, vocab).with_bias(false).init(device))),
             flag_head: head(LinearConfig::new(d, 1).init(device)),
             start_emb: init_class_emb(self.n_start_embeddings, d, device),
+            force_end_on_start: self.force_end_on_start,
         }
     }
 

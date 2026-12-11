@@ -81,7 +81,7 @@ pub use cache::{
 };
 pub use hnet::{
     HNet, HNetCaches, HNetShape, HNetStageShape, HNetVocabNetwork, HNetVocabShape, Routing,
-    StepMode,
+    RoutingMode, StepMode,
 };
 pub use layer::{Layer, LayerUntied};
 pub use layers::{Layers, LayersBuilder};

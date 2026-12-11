@@ -5,10 +5,10 @@
 //!   z̄ₖ = Pₖ·ẑₖ + (1 − Pₖ)·z̄ₖ₋₁        z̄₋₁ = the carry of the previous call
 //! ```
 //!
-//! `Pₖ` is the router probability at the chunk boundary of chunk `k`, clamped
+//! `Pₖ` is the router probability at the kept position of chunk `k`, clamped
 //! to `[10⁻⁴, 1 − 10⁻⁴]`. A confident chunk (`P ≈ 1`) passes through. A weak
 //! chunk (`P ≈ ½`) mixes with the chunk before it. This is the path on which
-//! the gradient reaches the chunk-boundary decision, which is discrete.
+//! the gradient reaches the router decision, which is discrete.
 //!
 //! The reference runs this recurrence through the Mamba-2 SSD kernel (state
 //! size 1, `A = −1`, `Δ = −ln(1 − P)`). Here it is the same scan in plain

@@ -1,12 +1,18 @@
-//! The routing module of H-Net: it decides where a chunk starts.
+//! The routing module of H-Net: it marks chunk starts or chunk ends.
 //!
 //! ```text
 //!   pₜ = ½·(1 − cos(W_q x̂ₜ₋₁, W_k x̂ₜ)) ∈ [0, 1]      bₜ = [pₜ > ½]
 //! ```
 //!
-//! `x̂` is the output of the encoder. A position starts a new chunk (`bₜ = 1`)
-//! when its `x̂` turns away from the `x̂` of the position before it. The first
-//! position of a sequence has no position before it, so `p₀ = 1`.
+//! `x̂` is the output of the encoder. A position is kept (`bₜ = 1`) when its
+//! `x̂` turns away from the `x̂` of the position before it. [`RoutingMode`]
+//! pairs the marked chunk edge with the kept position (ADR-0014):
+//!
+//! - [`RoutingMode::Start`]: `bₜ = 1` marks a chunk start and keeps `t`. A
+//!   fresh row has no position before position 0, so `p₀ = 1`.
+//! - [`RoutingMode::End`]: `bₜ = 1` marks a chunk end and keeps `t`. A fresh
+//!   row forces no position 0. Positions before the first chunk end read the
+//!   initial smooth vector `z̄₀`.
 //!
 //! The paper writes `q` on the current position and `k` on the previous
 //! position. The reference code (and this module) projects the previous
@@ -22,6 +28,20 @@
 use crate::utils::{div_eps, downcast, upcast};
 use burn::nn::{Linear, LinearConfig};
 use burn::prelude::*;
+
+/// Paired routing mode of an H-Net stage (ADR-0014).
+///
+/// Both modes keep the marked position (`t`), so a step adds no latency and
+/// needs no upsample shift.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RoutingMode {
+    /// Mark chunk starts and keep position `t`. A fresh row forces `p₀ = 1`.
+    #[default]
+    Start,
+    /// Mark chunk ends and keep position `t`. A fresh row forces no position 0
+    /// and reads the initial smooth vector `z̄₀` before the first chunk end.
+    End,
+}
 
 /// The routing module: two `d_model × d_model` maps, no bias, identity at
 /// init. So at init, `pₜ` is the cosine distance of two adjacent encoder
@@ -48,9 +68,10 @@ impl Router {
         Self { q_proj: identity(), k_proj: identity() }
     }
 
-    /// `pₜ` for every position of `x_bsd`, continued from `cache`. A row that
-    /// saw no token before this call gets `p₀ = 1`.
-    pub fn probs(&self, x_bsd: Tensor<3>, cache: &RouterCache) -> Tensor<2> {
+    /// `pₜ` for every position of `x_bsd`, continued from `cache`. Under
+    /// [`RoutingMode::Start`], a row that saw no token before this call gets
+    /// `p₀ = 1`. Under [`RoutingMode::End`], position 0 is not forced.
+    pub fn probs(&self, x_bsd: Tensor<3>, cache: &RouterCache, mode: RoutingMode) -> Tensor<2> {
         let [batch, sequence, _d_model] = x_bsd.dims();
         // The previous vector of each position: the cached vector, then the
         // vectors of all positions but the last.
@@ -60,26 +81,37 @@ impl Router {
             _ => Tensor::cat(vec![cached_b1d, x_bsd.clone().narrow(1, 0, sequence - 1)], 1),
         };
         let p_bs = cos_distance(self.q_proj.forward(prev_bsd), self.k_proj.forward(x_bsd));
-        // `p₀ = 1` where the row is new. Only column 0 can hold the first
-        // token.
-        let fresh_b1 = cache.seen_b.clone().lower_elem(0.5).reshape([batch, 1]);
-        let first_bs = Tensor::<1, Int>::arange(0..sequence as i64, &p_bs.device())
-            .reshape([1, sequence])
-            .equal_elem(0)
-            .expand([batch, sequence]);
-        let force_bs = first_bs.bool_and(fresh_b1.expand([batch, sequence]));
-        p_bs.mask_fill(force_bs, 1.0)
+        match mode {
+            RoutingMode::Start => {
+                // `p₀ = 1` where the row is new. Only column 0 can hold the
+                // first token.
+                let fresh_b1 = cache.seen_b.clone().lower_elem(0.5).reshape([batch, 1]);
+                let first_bs = Tensor::<1, Int>::arange(0..sequence as i64, &p_bs.device())
+                    .reshape([1, sequence])
+                    .equal_elem(0)
+                    .expand([batch, sequence]);
+                let force_bs = first_bs.bool_and(fresh_b1.expand([batch, sequence]));
+                p_bs.mask_fill(force_bs, 1.0)
+            }
+            RoutingMode::End => p_bs,
+        }
     }
 
     /// `p` of the new token `x_bd` of each row, continued from `cache`.
-    pub fn step_prob(&self, x_bd: Tensor<2>, cache: &RouterCache) -> Tensor<1> {
+    pub fn step_prob(&self, x_bd: Tensor<2>, cache: &RouterCache, mode: RoutingMode) -> Tensor<1> {
         let p_bs = cos_distance(
             self.q_proj.forward(cache.last_bd.clone()).unsqueeze_dim(1),
             self.k_proj.forward(x_bd).unsqueeze_dim(1),
         );
         let [batch, 1] = p_bs.dims() else { unreachable!() };
-        let fresh_b = cache.seen_b.clone().lower_elem(0.5);
-        p_bs.reshape([batch]).mask_fill(fresh_b, 1.0)
+        let p_b = p_bs.reshape([batch]);
+        match mode {
+            RoutingMode::Start => {
+                let fresh_b = cache.seen_b.clone().lower_elem(0.5);
+                p_b.mask_fill(fresh_b, 1.0)
+            }
+            RoutingMode::End => p_b,
+        }
     }
 }
 
@@ -147,19 +179,20 @@ impl RouterCache {
 /// What the router of one stage decided in one call.
 ///
 /// A training loop reads it for the ratio loss ([`Self::ratio_loss`]), and a
-/// sampler reads it to show where the chunks start.
+/// sampler reads it to show each kept position (chunk start or chunk end).
 #[derive(Clone, Debug)]
 pub struct Routing {
     /// `pₜ`, `[batch, sequence]`.
     pub prob_bs: Tensor<2>,
-    /// `bₜ = [pₜ > ½]`, `[batch, sequence]`: `true` at each chunk boundary.
-    /// It is `false` on every absent position.
-    pub chunk_boundary_bs: Tensor<2, Bool>,
+    /// `bₜ = [pₜ > ½]`, `[batch, sequence]`: `true` at each kept position
+    /// (chunk start in `Start` mode, chunk end in `End` mode). It is `false`
+    /// on every absent position.
+    pub kept_bs: Tensor<2, Bool>,
     /// The absent positions of this stage, `[batch, sequence]` (`None` ⇒
     /// none): the padding of the call. A position is also absent when its
-    /// token did not reach this stage (the outer stage started no chunk
-    /// there). This occurs in a `step`, and in a `forward` that no token of
-    /// this stage reached.
+    /// token did not reach this stage (the outer stage did not keep it). This
+    /// occurs in a `step`, and in a `forward` that no token of this stage
+    /// reached.
     pub pad_bs: Option<Tensor<2, Bool>>,
 }
 
@@ -168,22 +201,22 @@ impl Routing {
     pub(crate) fn absent(batch: usize, device: &Device) -> Self {
         Self {
             prob_bs: Tensor::zeros([batch, 1], device),
-            chunk_boundary_bs: Tensor::<2, Int>::zeros([batch, 1], device).equal_elem(1),
+            kept_bs: Tensor::<2, Int>::zeros([batch, 1], device).equal_elem(1),
             pad_bs: Some(Tensor::<2, Int>::zeros([batch, 1], device).equal_elem(0)),
         }
     }
 
-    /// `(F, G)`, each `[1]`: the share of the real tokens that start a chunk,
-    /// and the mean `p` over the real tokens. A call with no real token gives
-    /// `0`.
+    /// `(F, G)`, each `[1]`: the share of the real tokens that are kept
+    /// positions, and the mean `p` over the real tokens. A call with no real
+    /// token gives `0`.
     pub fn fractions(&self) -> (Tensor<1>, Tensor<1>) {
-        let chunk_boundary_bs = self.chunk_boundary_bs.clone().float();
+        let kept_bs = self.kept_bs.clone().float();
         match &self.pad_bs {
-            None => (chunk_boundary_bs.mean(), self.prob_bs.clone().mean()),
+            None => (kept_bs.mean(), self.prob_bs.clone().mean()),
             Some(pad_bs) => {
                 let real_bs = pad_bs.clone().bool_not().float();
                 let n = real_bs.clone().sum().clamp_min(1.0);
-                let f = chunk_boundary_bs.sum() / n.clone();
+                let f = kept_bs.sum() / n.clone();
                 let g = (self.prob_bs.clone() * real_bs).sum() / n;
                 (f, g)
             }

@@ -41,6 +41,10 @@ pub struct HNetVocabNetwork<E: Module, M: Module> {
     pub flag_head: Linear,
     /// The start embeddings, `[n_start, d₀]` (`None` ⇒ none).
     pub start_emb: Option<Param<Tensor<2>>>,
+    /// Force `p = 1.0` at stage 0 on the last start embedding in
+    /// [`Self::forward_opened`] and [`Self::prime`].
+    #[module(skip)]
+    pub force_end_on_start: bool,
 }
 
 impl<E: CausalBlock, M: CausalBlock> HNetVocabNetwork<E, M>
@@ -71,7 +75,9 @@ where
     /// [`Self::forward`] over a **new** sequence, with the start embeddings in
     /// front of it: logits `[batch, n_start + sequence, padded_vocab + 1]`. The
     /// logits at the last start embedding predict the first token. `pad` marks
-    /// the padding of `x` (the start embeddings are never padding).
+    /// the padding of `x` (the start embeddings are never padding). When
+    /// `force_end_on_start` is true, stage 0 forces `p = 1.0` at the last
+    /// start embedding.
     pub fn forward_opened(
         &self,
         x: Tensor<3, Int>,
@@ -92,7 +98,12 @@ where
                 (Tensor::cat(vec![start, x], 1), pad)
             }
         };
-        let (y, caches, routing) = self.hnet.forward(x, None, options, pad);
+        let force_pos = self.force_end_on_start.then(|| {
+            self.n_start()
+                .checked_sub(1)
+                .expect("force_end_on_start requires at least one start embedding")
+        });
+        let (y, caches, routing) = self.hnet.forward_with_forced_pos(x, None, options, pad, force_pos);
         (self.heads(y), caches, routing)
     }
 
@@ -113,7 +124,8 @@ where
     /// Step the start embeddings alone, from a new sequence, for `batch` rows.
     /// Returns the logits at the last start embedding (which predict the first
     /// token) and the caches, or `None` when there are no start embeddings.
-    /// `prime` then `step` runs what [`Self::forward_opened`] runs.
+    /// `prime` then `step` runs what [`Self::forward_opened`] runs, including
+    /// `force_end_on_start` at stage 0 on the last start embedding.
     pub fn prime(&self, batch: usize, mode: StepMode) -> Option<(Tensor<2>, HNetCaches<E, M>)> {
         let emb = self.start_emb.as_ref()?.val();
         let [n, d] = emb.dims();
@@ -121,7 +133,8 @@ where
         let mut last = None;
         for i in 0..n {
             let row = emb.clone().narrow(0, i, 1).expand([batch, d]);
-            let (y, c, _) = self.hnet.step(row, caches, mode);
+            let force = self.force_end_on_start && i + 1 == n;
+            let (y, c, _) = self.hnet.step_with_forced_stage0(row, caches, mode, force);
             caches = Some(c);
             last = Some(y);
         }
