@@ -69,6 +69,14 @@ fn bools<const D: usize>(t: Tensor<D, Bool>) -> Vec<bool> {
     t.int().into_data().iter::<i64>().map(|v| v != 0).collect()
 }
 
+/// Zero `W_q` on a cosine router so every non-forced position gets `p = 0.5`.
+fn zero_cosine_q(router: &mut Router) {
+    let Router::Cosine(cosine) = router else {
+        panic!("expected a Cosine router");
+    };
+    cosine.q_proj.weight = cosine.q_proj.weight.clone().map(|w| w.zeros_like());
+}
+
 /// `step` unrolled over the positions of `x` (`[batch, sequence, d]`).
 fn step_unrolled(
     net: &Net,
@@ -173,8 +181,7 @@ fn only_a_new_sequence_forces_its_first_chunk_start() {
     let mut net = net(&[8], 8, &device);
     // W_q = 0 gives cos = 0, so p = ½ and no position starts a chunk on its
     // own.
-    let q = &mut net.stages[0].router.q_proj;
-    q.weight = q.weight.clone().map(|w| w.zeros_like());
+    zero_cosine_q(&mut net.stages[0].router);
     let x = randn([2, 6, 8], &device);
 
     let (_, caches, routing) = net.forward(x.clone(), None, ((), ()), None);
@@ -278,10 +285,8 @@ fn padded_rows_match_each_row_alone() {
 fn a_call_without_kept_positions_skips_the_inner_hnet() {
     let device = test_device();
     let mut net = net(&[8, 8], 12, &device);
-    let q = &mut net.stages[1].router.q_proj;
-    q.weight = q.weight.clone().map(|w| w.zeros_like());
-    let q = &mut net.stages[0].router.q_proj;
-    q.weight = q.weight.clone().map(|w| w.zeros_like());
+    zero_cosine_q(&mut net.stages[1].router);
+    zero_cosine_q(&mut net.stages[0].router);
     let x = randn([2, 9, 8], &device);
     let (_, warm, _) = net.forward(x.clone().narrow(1, 0, 3), None, ((), ()), None);
     let (y_fwd, c_fwd, routing) = net.forward(x.clone().narrow(1, 3, 6), Some(warm.clone()), ((), ()), None);
@@ -470,7 +475,7 @@ fn muon_plan_scopes_each_stack() {
     assert!(line("stages.0.encoder.real_layers.0.block.in_proj.weight").ends_with("muon[all:6]"));
     assert!(line("stages.0.decoder.real_layers.1.block.out_proj.weight").ends_with("muon[all:6]"));
     assert!(line("main.layers.real_layers.0.block.in_proj.weight").ends_with("muon[all:10]"));
-    assert!(line("stages.0.router.q_proj.weight").ends_with("fallback"));
+    assert!(line("stages.0.router.Cosine.q_proj.weight").ends_with("fallback"));
     assert!(line("stages.0.init_smooth").ends_with("fallback"));
     assert!(line("stages.0.residual_proj.weight").ends_with("fallback"));
 }
@@ -487,8 +492,7 @@ fn end_mode_forces_no_position_zero_and_skips_when_empty() {
     let device = test_device();
     let mut net = end_net(&[8, 8], 12, &device);
     for stage in &mut net.stages {
-        let q = &mut stage.router.q_proj;
-        q.weight = q.weight.clone().map(|w| w.zeros_like());
+        zero_cosine_q(&mut stage.router);
     }
     let x = randn([2, 6, 8], &device);
 
@@ -680,8 +684,7 @@ fn learnable_init_smooth_feeds_zero_chunk_skip_and_matches_step() {
     assert!(max_init == 0.0, "init_smooth must start at zero, got max {max_init}");
 
     // Force zero kept positions so every position reads `z̄₀`.
-    let q = &mut net.stages[0].router.q_proj;
-    q.weight = q.weight.clone().map(|w| w.zeros_like());
+    zero_cosine_q(&mut net.stages[0].router);
     let x = randn([2, 6, 8], &device);
     let w = randn([2, 6, 8], &device);
 
@@ -768,8 +771,7 @@ fn force_last_closes_the_last_real_position_of_each_non_empty_row() {
     // `force_last` keeps positions.
     let mut zero_q = init_net(&hnet_shape, &[8, 8], 12, &device);
     for stage in &mut zero_q.stages {
-        let q = &mut stage.router.q_proj;
-        q.weight = q.weight.clone().map(|w| w.zeros_like());
+        zero_cosine_q(&mut stage.router);
     }
 
     // Unpadded batch: column 5 is forced in both rows at stage 0, and column 0
@@ -880,8 +882,7 @@ fn force_end_on_start_matches_prime_then_steps() {
         .with_n_start_embeddings(3)
         .with_force_end_on_start(true)
         .init(&blocks1, &RefBlockConfig::new(8), &device);
-    zero_q.hnet.stages[0].router.q_proj.weight =
-        zero_q.hnet.stages[0].router.q_proj.weight.clone().map(|w| w.zeros_like());
+    zero_cosine_q(&mut zero_q.hnet.stages[0].router);
     let ids = Tensor::<2, Int>::random([2, 5], Distribution::Uniform(0.0, 11.0), &device);
     let flags = Tensor::<2, Int>::zeros([2, 5], &device);
     let x = Tensor::stack::<3>(vec![ids, flags], 2);
@@ -939,15 +940,612 @@ fn force_end_on_start_matches_prime_then_steps() {
     }
 }
 
-/// Default stage and vocab shapes select `Start` mode and leave
-/// `learnable_init_smooth`, `force_last` and `force_end_on_start` off.
+/// Default stage and vocab shapes select `Start` mode, `Cosine` router and
+/// leave `learnable_init_smooth`, `force_last` and `force_end_on_start` off.
 #[test]
 fn shape_defaults_keep_start_mode_and_flags_off() {
     let stack = NetworkShape::new(2);
     let stage = HNetStageShape::new(stack.clone(), stack.clone());
     assert_eq!(stage.routing_mode, RoutingMode::Start);
+    assert_eq!(stage.router_kind, RouterKind::Cosine);
     assert!(!stage.learnable_init_smooth);
     assert!(!stage.force_last);
-    let vocab = HNetVocabShape::new(HNetShape::new(vec![stage], stack), 11);
+    let vocab = HNetVocabShape::new(HNetShape::new(vec![stage.clone()], stack), 11);
     assert!(!vocab.force_end_on_start);
+
+    // Serializable round-trip: both default `Cosine` and `Predictor` persist.
+    let default_json = burn::config::config_to_json(&stage);
+    let default_rt = HNetStageShape::load_binary(default_json.as_bytes()).unwrap();
+    assert_eq!(default_rt.router_kind, RouterKind::Cosine);
+
+    let pred_stage = stage
+        .with_routing_mode(RoutingMode::End)
+        .with_router_kind(RouterKind::Predictor);
+    let pred_json = burn::config::config_to_json(&pred_stage);
+    let pred_rt = HNetStageShape::load_binary(pred_json.as_bytes()).unwrap();
+    assert_eq!(pred_rt.router_kind, RouterKind::Predictor);
+}
+
+// ---------------------------------------------------------------------------
+// Per-stage router kind: Predictor and mixed Cosine / Predictor
+// ---------------------------------------------------------------------------
+
+/// Build an `HNetShape` with per-stage `(RoutingMode, RouterKind)` settings.
+fn shape_with_routers(stages: &[(RoutingMode, RouterKind)]) -> HNetShape {
+    let stack = || NetworkShape::new(2);
+    HNetShape::new(
+        stages
+            .iter()
+            .map(|&(mode, kind)| HNetStageShape::new(stack(), stack()).with_routing_mode(mode).with_router_kind(kind))
+            .collect(),
+        stack(),
+    )
+    .with_smooth_scan_block(4)
+}
+
+/// Draw non-zero weights on every `Predictor` router in `stages` so the tests
+/// exercise both kept (`p > 0.5`) and non-kept (`p <= 0.5`) positions.
+fn activate_predictors(stages: &mut [HNetStage<RefBlock>]) {
+    for stage in stages {
+        if let Router::Predictor(pred) = &mut stage.router {
+            pred.proj.weight = pred.proj.weight.clone().map(|w| {
+                Tensor::random(w.shape(), Distribution::Normal(0.0, 0.8), &w.device())
+                    .set_require_grad(w.is_require_grad())
+            });
+            pred.proj.bias = pred.proj.bias.clone().map(|b| {
+                b.map(|t| {
+                    Tensor::full(t.shape(), 0.15, &t.device()).set_require_grad(t.is_require_grad())
+                })
+            });
+        }
+    }
+}
+
+/// Build an H-Net from per-stage router settings with active residual and
+/// predictor weights.
+fn mixed_net(
+    stages: &[(RoutingMode, RouterKind)],
+    widths: &[usize],
+    main: usize,
+    device: &Device,
+) -> Net {
+    let mut net = init_net(&shape_with_routers(stages), widths, main, device);
+    activate_predictors(&mut net.stages);
+    net
+}
+
+#[test]
+#[should_panic(expected = "RoutingMode::End")]
+fn predictor_in_start_mode_panics() {
+    let device = test_device();
+    let blocks = [RefBlockConfig::new(8)];
+    let shape = shape_with_routers(&[(RoutingMode::Start, RouterKind::Predictor)]);
+    let _ = shape.init(&blocks, &RefBlockConfig::new(8), &device);
+}
+
+/// A fresh `Predictor` router starts with zero weight and bias and preserves
+/// `require_grad`. It outputs `p = 0.5`, keeps no position, skips the inner
+/// H-Net, matches `step` in both modes and gets ratio-loss gradients.
+#[test]
+fn predictor_initial_prob_is_half_and_skips_when_empty() {
+    let device = test_device().autodiff();
+    let hnet_shape = shape_with_routers(&[
+        (RoutingMode::End, RouterKind::Predictor),
+        (RoutingMode::End, RouterKind::Predictor),
+    ]);
+    let net = init_net(&hnet_shape, &[8, 8], 12, &device);
+
+    for stage in &net.stages {
+        let Router::Predictor(pred) = &stage.router else {
+            panic!("expected Predictor router");
+        };
+        let w = pred.proj.weight.val();
+        let b = pred.proj.bias.as_ref().expect("predictor has bias").val();
+        assert!(w.is_require_grad(), "predictor weight must keep require_grad");
+        assert!(b.is_require_grad(), "predictor bias must keep require_grad");
+        assert_eq!(w.abs().max().into_scalar::<f32>(), 0.0, "predictor weight must start at zero");
+        assert_eq!(b.abs().max().into_scalar::<f32>(), 0.0, "predictor bias must start at zero");
+    }
+
+    let x = randn([2, 6, 8], &device);
+    let w_loss = randn([2, 6, 8], &device);
+    let (y_fwd, c_fwd, routing) = net.forward(x.clone(), None, ((), ()), None);
+    assert!(bools(routing[0].kept_bs.clone()).iter().all(|b| !b));
+    let probs0: Vec<f32> = routing[0].prob_bs.clone().into_data().try_into_vec_as().unwrap();
+    for (idx, p) in probs0.iter().enumerate() {
+        assert!((p - 0.5).abs() < dtype_tol(1e-5), "idx {idx}: expected p = 0.5, got {p}");
+    }
+    let (f, g) = routing[0].fractions();
+    assert!(f.into_scalar::<f32>().abs() < dtype_tol(1e-5), "no position is kept");
+    assert!((g.into_scalar::<f32>() - 0.5).abs() < dtype_tol(1e-5), "mean p is 0.5");
+    let loss = routing[0].ratio_loss(4.0).into_scalar::<f32>();
+    assert!((loss - 2.0 / 3.0).abs() < dtype_tol(1e-4), "loss = {loss}");
+
+    // With zero kept positions and zero `z̄₀`, `up_bsd` is zero so the task
+    // loss alone gives zero router gradient. `ratio_loss` drives non-zero
+    // gradients into both weight and bias even at zero init.
+    let g_ratio = routing[0].ratio_loss(4.0).backward();
+    let Router::Predictor(pred0) = &net.stages[0].router else { unreachable!() };
+    let gw_ratio = pred0.proj.weight.val().grad(&g_ratio).expect("predictor weight gets ratio_loss grad");
+    let gb_ratio = pred0.proj.bias.as_ref().unwrap().val().grad(&g_ratio).expect("predictor bias gets ratio_loss grad");
+    assert!(gw_ratio.abs().max().into_scalar::<f32>() > 1e-6);
+    assert!(gb_ratio.abs().max().into_scalar::<f32>() > 1e-6);
+
+    let (y_fwd_g, _, _) = net.forward(x.clone(), None, ((), ()), None);
+    let g_fwd = (y_fwd_g * w_loss.clone()).sum().backward();
+    for mode in [StepMode::Masked, StepMode::Gathered] {
+        let (y_step, c_step, kept) = step_unrolled(&net, x.clone(), None, mode);
+        assert!(bools(Tensor::cat(kept, 1)).iter().all(|b| !b), "{mode:?}: kept mask");
+        assert!(max_rel_diff(y_fwd.clone(), y_step.clone()) < dtype_tol(TOL), "{mode:?}: outputs");
+        assert!(cache_diff(c_fwd.clone(), c_step) < dtype_tol(TOL), "{mode:?}: caches");
+        let g_step = (y_step * w_loss.clone()).sum().backward();
+        // `forward` and `Gathered` skip stage 1 (None grad), while `Masked`
+        // runs stage 1 and zeroes its contribution (Some(0) grad).
+        for ((path, a), (_, b)) in param_grads(&net, &g_fwd).into_iter().zip(param_grads(&net, &g_step)) {
+            match (a, b) {
+                (Some(a), Some(b)) => {
+                    let diff = max_rel_diff(b, a);
+                    assert!(diff < dtype_tol(1e-3), "{mode:?}: `{path}` grad diff = {diff}");
+                }
+                (None, Some(b)) if mode == StepMode::Masked => {
+                    let max_g = b.abs().max().into_scalar::<f32>();
+                    assert!(max_g < dtype_tol(1e-6), "{mode:?}: skipped `{path}` leaked grad {max_g}");
+                }
+                (None, None) => {}
+                (a, b) => panic!("{mode:?}: `{path}` grad presence differs ({}, {})", a.is_some(), b.is_some()),
+            }
+        }
+    }
+}
+
+/// `Router::Predictor` reads only `x̂ₜ` at each position (not `x̂ₜ₋₁`) and
+/// matches `σ(w · x̂ₜ + b)`.
+#[test]
+fn predictor_reads_only_current_position() {
+    let device = test_device();
+    let mut router = Router::init(RouterKind::Predictor, 4, &device);
+    let w_vals = [0.5f32, -1.0, 0.25, 0.75];
+    let b_val = -0.3f32;
+    let Router::Predictor(pred) = &mut router else { unreachable!() };
+    let w_shape = pred.proj.weight.val().dims();
+    pred.proj.weight = pred.proj.weight.clone().map(|w| {
+        Tensor::<1>::from_data(w_vals, &w.device())
+            .reshape(w_shape)
+            .set_require_grad(w.is_require_grad())
+    });
+    pred.proj.bias = pred.proj.bias.clone().map(|b| {
+        b.map(|t| Tensor::<1>::from_data([b_val], &t.device()).set_require_grad(t.is_require_grad()))
+    });
+
+    let x0 = [1.0f32, 2.0, -1.0, 0.5];
+    let x1 = [-0.5f32, 0.4, 1.2, -0.8];
+    let alt_x0 = [-3.0f32, 5.0, 4.0, -2.0];
+    let seq_a = Tensor::<3>::from_data([[x0, x1]], &device);
+    let seq_b = Tensor::<3>::from_data([[alt_x0, x1]], &device);
+
+    let cache = router.zero_cache(1, 4, &device);
+    let pa: Vec<f32> = router
+        .probs(seq_a, &cache, RoutingMode::End)
+        .into_data()
+        .try_into_vec_as()
+        .unwrap();
+    let pb: Vec<f32> = router
+        .probs(seq_b, &cache, RoutingMode::End)
+        .into_data()
+        .try_into_vec_as()
+        .unwrap();
+    let expected = |x: [f32; 4]| {
+        let logit: f32 = x.iter().zip(w_vals).map(|(a, b)| a * b).sum::<f32>() + b_val;
+        1.0 / (1.0 + (-logit).exp())
+    };
+    assert!((pa[0] - expected(x0)).abs() < dtype_tol(1e-5), "pos 0: got {}", pa[0]);
+    assert!((pa[1] - expected(x1)).abs() < dtype_tol(1e-5), "pos 1: got {}", pa[1]);
+    assert!((pa[1] - pb[1]).abs() < dtype_tol(1e-6), "pos 1 must not depend on pos 0");
+}
+
+/// `RouterCache::Predictor` carries zero tensors across `CacheTensors`
+/// traversal, while `Cosine` carries two. Both plain and autodiff+checkpoint
+/// detaches preserve values, devices and strategies.
+#[test]
+fn predictor_cache_traversal_holds_no_router_tensors() {
+    struct Count(usize);
+    impl TensorZip for Count {
+        fn zip<const D: usize>(&mut self, a: Tensor<D>, _b: Tensor<D>) -> Tensor<D> {
+            self.0 += 1;
+            a
+        }
+    }
+    for device in [test_device(), test_device().autodiff().gradient_checkpointing()] {
+        // 1-stage Predictor: 2 encoder + 0 router + 1 smooth + 2 decoder + 2 main = 7.
+        let pred_net = mixed_net(&[(RoutingMode::End, RouterKind::Predictor)], &[8], 12, &device);
+        let (_, caches, _) = pred_net.forward(randn([2, 5, 8], &device), None, ((), ()), None);
+        assert!(matches!(caches.stages[0].router, RouterCache::Predictor));
+        let mut count = Count(0);
+        let detached = cache_detach(caches.clone());
+        let _ = detached.clone().zip_tensors(caches.clone(), &mut count);
+        assert_eq!(count.0, 7, "1-stage Predictor cache holds 7 tensors");
+        assert!(cache_diff(detached, caches) < dtype_tol(TOL));
+
+        // 2-stage mixed [Cosine, Predictor]: (2+2+1+2) + (2+0+1+2) + 2 = 14.
+        let mix_net = mixed_net(
+            &[(RoutingMode::End, RouterKind::Cosine), (RoutingMode::End, RouterKind::Predictor)],
+            &[8, 8],
+            12,
+            &device,
+        );
+        let (_, caches, _) = mix_net.forward(randn([2, 5, 8], &device), None, ((), ()), None);
+        assert!(matches!(caches.stages[0].router, RouterCache::Cosine { .. }));
+        assert!(matches!(caches.stages[1].router, RouterCache::Predictor));
+        let mut count = Count(0);
+        let detached = cache_detach(caches.clone());
+        let _ = detached.clone().zip_tensors(caches.clone(), &mut count);
+        assert_eq!(count.0, 14, "mixed Cosine/Predictor cache holds 14 tensors");
+        assert!(cache_diff(detached, caches) < dtype_tol(TOL));
+    }
+}
+
+/// `End` with `Predictor` and mixed `Cosine` / `Predictor` stages: `forward`
+/// equals `step` unrolled on outputs, caches and `kept_bs` in both step modes.
+#[test]
+fn predictor_and_mixed_forward_equals_step_unrolled() {
+    let device = test_device();
+    let cases: [(&str, &[(RoutingMode, RouterKind)], &[usize], usize); 5] = [
+        ("pred-1", &[(RoutingMode::End, RouterKind::Predictor)], &[8], 12),
+        (
+            "pred-2",
+            &[(RoutingMode::End, RouterKind::Predictor), (RoutingMode::End, RouterKind::Predictor)],
+            &[6, 10],
+            10,
+        ),
+        (
+            "end-cos-pred",
+            &[(RoutingMode::End, RouterKind::Cosine), (RoutingMode::End, RouterKind::Predictor)],
+            &[6, 10],
+            10,
+        ),
+        (
+            "start-cos-pred",
+            &[(RoutingMode::Start, RouterKind::Cosine), (RoutingMode::End, RouterKind::Predictor)],
+            &[8, 8],
+            12,
+        ),
+        (
+            "pred-cos",
+            &[(RoutingMode::End, RouterKind::Predictor), (RoutingMode::End, RouterKind::Cosine)],
+            &[6, 10],
+            10,
+        ),
+    ];
+    for (name, stages, widths, main) in cases {
+        let net = mixed_net(stages, widths, main, &device);
+        let x = randn([3, 12, widths[0]], &device);
+        let (y_fwd, c_fwd, routing) = net.forward(x.clone(), None, ((), ()), None);
+        let kept0 = bools(routing[0].kept_bs.clone());
+        assert!(
+            kept0.iter().any(|&b| b) && kept0.iter().any(|&b| !b),
+            "{name}: expected both kept and non-kept positions at stage 0"
+        );
+        for mode in [StepMode::Masked, StepMode::Gathered] {
+            let (y_step, c_step, kept) = step_unrolled(&net, x.clone(), None, mode);
+            let tag = format!("{name}, {mode:?}");
+            assert_eq!(kept0, bools(Tensor::cat(kept, 1)), "{tag}: kept_bs differs");
+            assert!(max_rel_diff(y_fwd.clone(), y_step) < dtype_tol(TOL), "{tag}: outputs");
+            assert!(cache_diff(c_fwd.clone(), c_step) < dtype_tol(TOL), "{tag}: caches");
+        }
+    }
+}
+
+/// `End` with `Predictor` and mixed `Cosine` / `Predictor` stages: `forward`
+/// and `step` unrolled produce the same gradients for every float parameter
+/// and for the input, across both step modes.
+#[test]
+fn predictor_and_mixed_forward_and_step_have_the_same_gradients() {
+    let device = test_device().autodiff();
+    let cases: [(&str, &[(RoutingMode, RouterKind)]); 3] = [
+        (
+            "pred-pred",
+            &[(RoutingMode::End, RouterKind::Predictor), (RoutingMode::End, RouterKind::Predictor)],
+        ),
+        (
+            "cos-pred",
+            &[(RoutingMode::End, RouterKind::Cosine), (RoutingMode::End, RouterKind::Predictor)],
+        ),
+        (
+            "pred-cos",
+            &[(RoutingMode::End, RouterKind::Predictor), (RoutingMode::End, RouterKind::Cosine)],
+        ),
+    ];
+    for (name, stages) in cases {
+        let net = mixed_net(stages, &[6, 10], 10, &device);
+        let x = randn([2, 12, 6], &device).require_grad();
+        let w = randn([2, 12, 6], &device);
+
+        let grads_of = |y: Tensor<3>| (y * w.clone()).sum().backward();
+        let (y_fwd, _, _) = net.forward(x.clone(), None, ((), ()), None);
+        let g_fwd = grads_of(y_fwd);
+        assert!(param_grads(&net, &g_fwd).iter().any(|(p, _)| p.contains("Predictor.proj.weight")));
+        assert!(param_grads(&net, &g_fwd).iter().any(|(p, _)| p.contains("Predictor.proj.bias")));
+
+        for mode in [StepMode::Masked, StepMode::Gathered] {
+            let tag = format!("{name}, {mode:?}");
+            let (y_step, _, _) = step_unrolled(&net, x.clone(), None, mode);
+            let g_step = grads_of(y_step);
+            assert_param_grads_match(&net, &g_fwd, &g_step, true, &tag);
+            assert!(
+                max_rel_diff(x.grad(&g_step).unwrap(), x.grad(&g_fwd).unwrap()) < dtype_tol(1e-3),
+                "{tag}: input grad"
+            );
+        }
+    }
+}
+
+/// `End` with `Predictor` and mixed `Cosine` / `Predictor` stages: a
+/// `forward` split into two windows through the cache equals one `forward`.
+#[test]
+fn predictor_and_mixed_forward_splits_into_windows_through_the_cache() {
+    let device = test_device();
+    let cases: [(&str, &[(RoutingMode, RouterKind)]); 3] = [
+        (
+            "pred-pred",
+            &[(RoutingMode::End, RouterKind::Predictor), (RoutingMode::End, RouterKind::Predictor)],
+        ),
+        (
+            "cos-pred",
+            &[(RoutingMode::End, RouterKind::Cosine), (RoutingMode::End, RouterKind::Predictor)],
+        ),
+        (
+            "pred-cos",
+            &[(RoutingMode::End, RouterKind::Predictor), (RoutingMode::End, RouterKind::Cosine)],
+        ),
+    ];
+    for (name, stages) in cases {
+        let net = mixed_net(stages, &[8, 8], 12, &device);
+        let x = randn([2, 13, 8], &device);
+        let (y_all, c_all, _) = net.forward(x.clone(), None, ((), ()), None);
+        let (y_a, c, _) = net.forward(x.clone().narrow(1, 0, 6), None, ((), ()), None);
+        let (y_b, c, _) = net.forward(x.narrow(1, 6, 7), Some(c), ((), ()), None);
+        assert!(max_rel_diff(y_all, Tensor::cat(vec![y_a, y_b], 1)) < dtype_tol(TOL), "{name}: outputs");
+        assert!(cache_diff(c_all, c) < dtype_tol(TOL), "{name}: caches");
+    }
+}
+
+/// `End` with `Predictor` and mixed `Cosine` / `Predictor` stages: each
+/// right-padded row matches that row run alone, from a warm cache and from
+/// no cache, including an empty row.
+#[test]
+fn predictor_and_mixed_padded_rows_match_each_row_alone() {
+    let device = test_device();
+    let cases: [(&str, &[(RoutingMode, RouterKind)]); 2] = [
+        (
+            "pred-pred",
+            &[(RoutingMode::End, RouterKind::Predictor), (RoutingMode::End, RouterKind::Predictor)],
+        ),
+        (
+            "cos-pred",
+            &[(RoutingMode::End, RouterKind::Cosine), (RoutingMode::End, RouterKind::Predictor)],
+        ),
+    ];
+    let lens = [11usize, 4, 0];
+    let pad = Tensor::<1, Int>::arange(0..11, &device)
+        .reshape([1, 11])
+        .expand([3, 11])
+        .greater_equal(Tensor::<2, Int>::from_data([[11], [4], [0]], &device).expand([3, 11]));
+
+    let row = |c: HNetCaches<RefBlock, RefBlock>, b: usize| {
+        let idx = Tensor::<1, Int>::from_data([b as i64], &device);
+        cache::gather_rows(c, &idx)
+    };
+    for (name, stages) in cases {
+        let net = mixed_net(stages, &[8, 8], 12, &device);
+        let x = randn([3, 11, 8], &device);
+        let (_, warm, _) = net.forward(randn([3, 5, 8], &device), None, ((), ()), None);
+        let zero = net.zero_caches(3, &device);
+        for (label, incoming) in [("from a warm cache", Some(warm)), ("from no cache", None)] {
+            let (y, caches, _) = net.forward(x.clone(), incoming.clone(), ((), ()), Some(pad.clone()));
+            for (b, &len) in lens.iter().enumerate() {
+                let incoming_b = incoming.clone().map(|c| row(c, b));
+                if len == 0 {
+                    let want_b = incoming_b.unwrap_or_else(|| row(zero.clone(), b));
+                    let diff = cache_diff(row(caches.clone(), b), want_b);
+                    assert!(diff < dtype_tol(TOL), "{name}, {label}, row {b}: cache diff = {diff}");
+                    continue;
+                }
+                let x_b = x.clone().narrow(0, b, 1).narrow(1, 0, len);
+                let (y_b, c_b, _) = net.forward(x_b, incoming_b, ((), ()), None);
+                let y_real = y.clone().narrow(0, b, 1).narrow(1, 0, len);
+                assert!(max_rel_diff(y_real, y_b) < dtype_tol(TOL), "{name}, {label}, row {b}: outputs");
+                assert!(cache_diff(row(caches.clone(), b), c_b) < dtype_tol(TOL), "{name}, {label}, row {b}: caches");
+            }
+        }
+    }
+}
+
+/// With `Predictor` stages, `force_last` forces `p = 1.0` at the last real
+/// position of every non-empty row, leaves empty rows untouched, and
+/// preserves padded-row isolation.
+#[test]
+fn predictor_force_last_closes_the_last_real_position() {
+    let device = test_device();
+    let mut hnet_shape = shape_with_routers(&[
+        (RoutingMode::End, RouterKind::Predictor),
+        (RoutingMode::End, RouterKind::Predictor),
+    ]);
+    for stage in &mut hnet_shape.stages {
+        stage.force_last = true;
+    }
+
+    // Zero-initialized predictors output p = 0.5 everywhere, so only
+    // `force_last` keeps positions.
+    let zero_pred = init_net(&hnet_shape, &[8, 8], 12, &device);
+    let x = randn([2, 6, 8], &device);
+    let (_, _, routing) = zero_pred.forward(x, None, ((), ()), None);
+    let last_only = [false, false, false, false, false, true];
+    assert_eq!(bools(routing[0].kept_bs.clone()), last_only.repeat(2));
+    let probs0: Vec<f32> = routing[0].prob_bs.clone().into_data().try_into_vec_as().unwrap();
+    for (idx, p) in probs0.iter().enumerate() {
+        let want = if idx % 6 == 5 { 1.0 } else { 0.5 };
+        assert!((p - want).abs() < dtype_tol(1e-5), "unpadded idx {idx}: got {p}, want {want}");
+    }
+    assert_eq!(bools(routing[1].kept_bs.clone()), vec![true, true]);
+
+    // Right-padded batch with lengths [7, 3, 1, 0].
+    let x_pad = randn([4, 7, 8], &device);
+    let pad = Tensor::<1, Int>::arange(0..7, &device)
+        .reshape([1, 7])
+        .expand([4, 7])
+        .greater_equal(Tensor::<2, Int>::from_data([[7], [3], [1], [0]], &device).expand([4, 7]));
+    let (_, _, routing) = zero_pred.forward(x_pad, None, ((), ()), Some(pad));
+    let mut want_kept = vec![false; 4 * 7];
+    want_kept[6] = true;
+    want_kept[7 + 2] = true;
+    want_kept[14] = true;
+    assert_eq!(bools(routing[0].kept_bs.clone()), want_kept);
+    assert_eq!(bools(routing[1].kept_bs.clone()), vec![true, true, true, false]);
+
+    // Padded-row isolation with active mixed [Cosine, Predictor] and `force_last`.
+    let mut mixed_shape = shape_with_routers(&[
+        (RoutingMode::End, RouterKind::Cosine),
+        (RoutingMode::End, RouterKind::Predictor),
+    ]);
+    for stage in &mut mixed_shape.stages {
+        stage.force_last = true;
+    }
+    let mut active = init_net(&mixed_shape, &[8, 8], 12, &device);
+    activate_predictors(&mut active.stages);
+    let iso_lens = [9usize, 4, 0];
+    let x_iso = randn([3, 9, 8], &device);
+    let pad_iso = Tensor::<1, Int>::arange(0..9, &device)
+        .reshape([1, 9])
+        .expand([3, 9])
+        .greater_equal(Tensor::<2, Int>::from_data([[9], [4], [0]], &device).expand([3, 9]));
+    let (y_iso, c_iso, _) = active.forward(x_iso.clone(), None, ((), ()), Some(pad_iso));
+    let row = |c: HNetCaches<RefBlock, RefBlock>, b: usize| {
+        let idx = Tensor::<1, Int>::from_data([b as i64], &device);
+        cache::gather_rows(c, &idx)
+    };
+    let zero = active.zero_caches(3, &device);
+    for (b, &len) in iso_lens.iter().enumerate() {
+        if len == 0 {
+            assert!(cache_diff(row(c_iso.clone(), b), row(zero.clone(), b)) < dtype_tol(TOL));
+            continue;
+        }
+        let (y_b, c_b, _) = active.forward(x_iso.clone().narrow(0, b, 1).narrow(1, 0, len), None, ((), ()), None);
+        assert!(max_rel_diff(y_iso.clone().narrow(0, b, 1).narrow(1, 0, len), y_b) < dtype_tol(TOL));
+        assert!(cache_diff(row(c_iso.clone(), b), c_b) < dtype_tol(TOL));
+    }
+}
+
+/// With a `Predictor` at stage 0, `force_end_on_start` forces `p = 1.0` on
+/// the last start embedding in both `forward_opened` and `prime`. Outputs,
+/// caches and gradients match across 1-stage `Predictor` and 2-stage mixed
+/// `[Predictor, Cosine]` in both step modes.
+#[test]
+fn predictor_force_end_on_start_matches_prime_then_steps() {
+    let device = test_device().autodiff();
+
+    // Zero-init 1-stage Predictor: only position `n_start - 1` is kept.
+    let blocks1 = [RefBlockConfig::new(8)];
+    let zero_pred = HNetVocabShape::new(
+        shape_with_routers(&[(RoutingMode::End, RouterKind::Predictor)]),
+        11,
+    )
+    .with_n_start_embeddings(3)
+    .with_force_end_on_start(true)
+    .init(&blocks1, &RefBlockConfig::new(8), &device);
+    let ids = Tensor::<2, Int>::random([2, 5], Distribution::Uniform(0.0, 11.0), &device);
+    let flags = Tensor::<2, Int>::zeros([2, 5], &device);
+    let x = Tensor::stack::<3>(vec![ids, flags], 2);
+
+    let (logits_fwd, c_fwd, routing) = zero_pred.forward_opened(x.clone(), ((), ()), None);
+    let want_kept = [false, false, true, false, false, false, false, false];
+    assert_eq!(bools(routing[0].kept_bs.clone()), want_kept.repeat(2));
+    let probs: Vec<f32> = routing[0].prob_bs.clone().into_data().try_into_vec_as().unwrap();
+    for (idx, p) in probs.iter().enumerate() {
+        let want = if idx % 8 == 2 { 1.0 } else { 0.5 };
+        assert!((p - want).abs() < dtype_tol(1e-5), "idx {idx}: got {p}, want {want}");
+    }
+    for mode in [StepMode::Masked, StepMode::Gathered] {
+        let (logits_step, caches) = prime_then_step(&zero_pred, x.clone(), mode);
+        assert!(max_rel_diff(logits_fwd.clone().narrow(1, 2, 6), logits_step) < dtype_tol(TOL));
+        assert!(cache_diff(c_fwd.clone(), caches) < dtype_tol(TOL));
+    }
+
+    // Active 1-stage Predictor (n_start = 1) and 2-stage mixed [Predictor, Cosine] (n_start = 3).
+    let cases: [(&str, &[(RoutingMode, RouterKind)], usize); 2] = [
+        ("pred-1", &[(RoutingMode::End, RouterKind::Predictor)], 1),
+        (
+            "pred-cos-2",
+            &[(RoutingMode::End, RouterKind::Predictor), (RoutingMode::End, RouterKind::Cosine)],
+            3,
+        ),
+    ];
+    for (name, stages, n_start) in cases {
+        let blocks: Vec<_> = (0..stages.len()).map(|_| RefBlockConfig::new(8)).collect();
+        let mut net = HNetVocabShape::new(shape_with_routers(stages), 11)
+            .with_n_start_embeddings(n_start)
+            .with_force_end_on_start(true)
+            .init(&blocks, &RefBlockConfig::new(10), &device);
+        for stage in &mut net.hnet.stages {
+            stage.residual_proj.weight = stage.residual_proj.weight.clone().map(|w| {
+                Tensor::random(w.shape(), Distribution::Normal(0.0, 0.3), &w.device())
+                    .set_require_grad(w.is_require_grad())
+            });
+        }
+        activate_predictors(&mut net.hnet.stages);
+
+        let ids = Tensor::<2, Int>::random([2, 7], Distribution::Uniform(0.0, 11.0), &device);
+        let flags = Tensor::<2, Int>::zeros([2, 7], &device);
+        let x = Tensor::stack::<3>(vec![ids, flags], 2);
+        let (logits_fwd, c_fwd, routing) = net.forward_opened(x.clone(), ((), ()), None);
+        let forced_col = bools(routing[0].kept_bs.clone().narrow(1, n_start - 1, 1));
+        assert!(forced_col.iter().all(|&b| b), "{name}: last start embedding must be kept");
+
+        let w = randn([2, 8, 12], &device);
+        let g_fwd = (logits_fwd.clone().narrow(1, n_start - 1, 8) * w.clone()).sum().backward();
+
+        for mode in [StepMode::Masked, StepMode::Gathered] {
+            let tag = format!("{name}, n_start={n_start}, {mode:?}");
+            let (logits_step, caches) = prime_then_step(&net, x.clone(), mode);
+            assert!(
+                max_rel_diff(logits_fwd.clone().narrow(1, n_start - 1, 8), logits_step.clone())
+                    < dtype_tol(TOL),
+                "{tag}: logits"
+            );
+            assert!(cache_diff(c_fwd.clone(), caches) < dtype_tol(TOL), "{tag}: caches");
+            let g_step = (logits_step * w.clone()).sum().backward();
+            assert_param_grads_match(&net, &g_fwd, &g_step, false, &tag);
+        }
+    }
+}
+
+/// The Muon plan keeps `Predictor` router weights and biases on the fallback
+/// optimizer while scoping layer-stack weights in mixed `Cosine` /
+/// `Predictor` stages.
+#[cfg(feature = "optim")]
+#[test]
+fn muon_plan_keeps_predictor_router_on_fallback() {
+    let device = test_device();
+    let blocks = [RefBlockConfig::new(6), RefBlockConfig::new(8)];
+    let main = RefBlockConfig::new(10);
+    let shape = shape_with_routers(&[
+        (RoutingMode::End, RouterKind::Cosine),
+        (RoutingMode::End, RouterKind::Predictor),
+    ]);
+    let net = shape.init(&blocks, &main, &device);
+    let plan = shape.muon_plan(&blocks, &main);
+    let report = plan.describe(&net);
+    let line = |path: &str| {
+        report
+            .lines()
+            .find(|l| l.contains(path))
+            .unwrap_or_else(|| panic!("no line for {path} in\n{report}"))
+            .to_string()
+    };
+    assert!(line("stages.0.encoder.real_layers.0.block.in_proj.weight").ends_with("muon[all:6]"));
+    assert!(line("stages.1.encoder.real_layers.0.block.in_proj.weight").ends_with("muon[all:8]"));
+    assert!(line("main.layers.real_layers.0.block.in_proj.weight").ends_with("muon[all:10]"));
+    assert!(line("stages.0.router.Cosine.q_proj.weight").ends_with("fallback"));
+    assert!(line("stages.0.router.Cosine.k_proj.weight").ends_with("fallback"));
+    assert!(line("stages.1.router.Predictor.proj.weight").ends_with("fallback"));
+    assert!(line("stages.1.router.Predictor.proj.bias").ends_with("fallback"));
 }

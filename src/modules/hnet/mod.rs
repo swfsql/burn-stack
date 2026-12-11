@@ -10,7 +10,7 @@
 //!
 //! ```text
 //!   x̂ˢ      = Eˢ(xˢ)                                encoder (a stack + RMSNorm)
-//!   pˢ, bˢ  = Router(x̂ˢ)                            pₜ = ½(1 − cos(W_q x̂ₜ₋₁, W_k x̂ₜ)), bₜ = [pₜ > ½]
+//!   pˢ, bˢ  = Router(x̂ˢ)                            Cosine or Predictor ([`RouterKind`]), bₜ = [pₜ > ½]
 //!   xˢ⁺¹    = x̂ˢ[bˢ]                                chunk: gather the kept positions
 //!   ẑˢ⁺¹    = the inner H-Net on xˢ⁺¹               the next stage, or the main stack M
 //!   z̄ₖ      = Pₖ ẑₖ + (1 − Pₖ) z̄ₖ₋₁                 smoothing (EMA over the chunks)
@@ -102,7 +102,7 @@ mod tests;
 
 pub use cache::{HNetCaches, HNetStageCache};
 pub use network::HNetVocabNetwork;
-pub use routing::{Router, RouterCache, Routing, RoutingMode};
+pub use routing::{CosineRouter, PredictorRouter, Router, RouterCache, RouterKind, Routing, RoutingMode};
 pub use shape::{HNetShape, HNetStageShape, HNetVocabShape};
 
 use crate::modules::{CausalBlock, Layers, RmsNorm};
@@ -397,7 +397,7 @@ where
                 let d = stage.width();
                 HNetStageCache {
                     encoder: stage.encoder.zero_caches(batch, device),
-                    router: RouterCache::zeros(batch, d, device),
+                    router: stage.router.zero_cache(batch, d, device),
                     smooth_bd: stage.initial_smooth(batch, device),
                     decoder: stage.decoder.zero_caches(batch, device),
                 }
@@ -437,7 +437,7 @@ where
             Some(h) => (Some(h.encoder), h.router, h.smooth_bd, Some(h.decoder)),
             None => (
                 None,
-                RouterCache::zeros(batch, d, &device),
+                stage.router.zero_cache(batch, d, &device),
                 stage.initial_smooth(batch, &device),
                 None,
             ),
@@ -533,7 +533,7 @@ where
             kept_bs: b_b.clone().reshape([batch, 1]),
             pad_bs: None,
         });
-        let router = RouterCache { last_bd: xh_bd.clone(), seen_b: head.router.seen_b.ones_like() };
+        let router = head.router.after_step(xh_bd.clone());
         let carry_bd = head.smooth_bd;
 
         // The inner H-Net, on the rows whose token is kept.

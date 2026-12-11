@@ -45,14 +45,27 @@ pub struct HNetCaches<E: Block, M: Block> {
     pub main: Vec<M::Cache>,
 }
 
+impl CacheTensors for RouterCache {
+    fn zip_tensors(self, other: Self, z: &mut impl TensorZip) -> Self {
+        match (self, other) {
+            (
+                Self::Cosine { last_bd: a_last, seen_b: a_seen },
+                Self::Cosine { last_bd: b_last, seen_b: b_seen },
+            ) => Self::Cosine {
+                last_bd: z.zip(a_last, b_last),
+                seen_b: z.zip(a_seen, b_seen),
+            },
+            (Self::Predictor, Self::Predictor) => Self::Predictor,
+            _ => panic!("the two router caches differ in router kind"),
+        }
+    }
+}
+
 impl<E: Block> CacheTensors for HNetStageCache<E> {
     fn zip_tensors(self, other: Self, z: &mut impl TensorZip) -> Self {
         Self {
             encoder: self.encoder.zip_tensors(other.encoder, z),
-            router: RouterCache {
-                last_bd: z.zip(self.router.last_bd, other.router.last_bd),
-                seen_b: z.zip(self.router.seen_b, other.router.seen_b),
-            },
+            router: self.router.zip_tensors(other.router, z),
             smooth_bd: z.zip(self.smooth_bd, other.smooth_bd),
             decoder: self.decoder.zip_tensors(other.decoder, z),
         }

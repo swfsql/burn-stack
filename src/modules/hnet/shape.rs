@@ -13,11 +13,13 @@
 //! residual rescale counts the residual branches of every stack from the
 //! outermost encoder down to that stack, as the reference does. Stage `s`
 //! counts the encoders and decoders of stages `0..=s`. The main stack counts
-//! those and its own. The router (identity), the initial smooth vectors
-//! (zero), the residual of the dechunking (zero) and the width vectors (zero)
-//! keep their own init.
+//! those and its own.
+//!
+//! The router (`Cosine` identity, `Predictor` zero) keeps its own init. The
+//! initial smooth vectors, the dechunking residual and the width vectors also
+//! start at zero.
 
-use crate::modules::hnet::{HNet, HNetMain, HNetStage, HNetVocabNetwork, Router, RoutingMode};
+use crate::modules::hnet::{HNet, HNetMain, HNetStage, HNetVocabNetwork, Router, RouterKind, RoutingMode};
 use crate::modules::network::padded_vocab;
 use crate::modules::{BlockConfig, Layers, NetworkShape, RmsNormConfig};
 use crate::utils::InitPolicy;
@@ -37,6 +39,10 @@ pub struct HNetStageShape {
     /// [`RoutingMode::End`]).
     #[config(default = "RoutingMode::Start")]
     pub routing_mode: RoutingMode,
+    /// Which router computes `pₜ` ([`RouterKind::Cosine`] default, or
+    /// [`RouterKind::Predictor`]). `Predictor` requires [`RoutingMode::End`].
+    #[config(default = "RouterKind::Cosine")]
+    pub router_kind: RouterKind,
     /// Use a learnable zero-initialized vector as the fresh-row initial smooth
     /// carry `z̄₀` instead of a constant zero vector.
     #[config(default = false)]
@@ -127,6 +133,10 @@ impl HNetShape {
             .zip(depths)
             .enumerate()
             .map(|(s, ((shape, block), depth))| {
+                assert!(
+                    shape.router_kind != RouterKind::Predictor || shape.routing_mode == RoutingMode::End,
+                    "stage {s}: RouterKind::Predictor requires RoutingMode::End",
+                );
                 let d = block.d_model();
                 let mut residual_proj = LinearConfig::new(d, d).init(device);
                 // `Param::map` reads the flag again from the tensor that it gets.
@@ -136,7 +146,7 @@ impl HNetShape {
                     pad_dimension: pad_dimension(d_in, d),
                     encoder: init_stack(&shape.encoder, block, depth, &format!("encoder {s}"), device),
                     encoder_norm: RmsNormConfig::new(d).init(device),
-                    router: Router::init(d, device),
+                    router: Router::init(shape.router_kind, d, device),
                     routing_mode: shape.routing_mode,
                     force_last: shape.force_last,
                     init_smooth: shape
