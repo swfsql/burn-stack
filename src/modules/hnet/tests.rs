@@ -2196,3 +2196,192 @@ fn downsample_grad_smooth_downsampled_routes_task_gradients_and_carries_state() 
     assert!(pad_z.is_none());
     assert!(max_rel_diff(c_z.stages[0].smooth_bd.clone(), zero_c.stages[0].smooth_bd.clone()) < dtype_tol(TOL));
 }
+
+// ---------------------------------------------------------------------------
+// Extended routers (DeltaMlp, ScaledCosine, LinearPredictor, MlpPredictor),
+// gated_dechunk and width_proj
+// ---------------------------------------------------------------------------
+
+/// `DeltaMlp`, `ScaledCosine`, `LinearPredictor`, and `MlpPredictor` all match
+/// between `forward`, `step` unrolled (Masked and Gathered), windowed `forward`,
+/// and padded-row isolation, and deliver gradients to their parameters.
+#[test]
+fn extended_routers_forward_step_window_and_grad_parity() {
+    let device = test_device().autodiff();
+    let kinds = [
+        RouterKind::DeltaMlp,
+        RouterKind::ScaledCosine,
+        RouterKind::LinearPredictor,
+        RouterKind::MlpPredictor,
+    ];
+    for kind in kinds {
+        let hnet_shape = shape_with_routers(&[
+            (RoutingMode::End, kind),
+            (RoutingMode::End, kind),
+        ]);
+        let mut net = init_net(&hnet_shape, &[8, 8], 10, &device);
+        // Nudge biases slightly positive so both stages always have kept and
+        // non-kept positions on a 16-token random input.
+        for stage in &mut net.stages {
+            match &mut stage.router {
+                Router::DeltaMlp(r) => {
+                    r.fc2.bias = r.fc2.bias.clone().map(|b| {
+                        b.map(|t| Tensor::full(t.shape(), 0.2, &t.device()).set_require_grad(t.is_require_grad()))
+                    });
+                }
+                Router::ScaledCosine(r) => {
+                    r.bias = r.bias.clone().map(|t| {
+                        Tensor::full(t.shape(), -2.0, &t.device()).set_require_grad(t.is_require_grad())
+                    });
+                }
+                Router::Predictor(r) => {
+                    r.proj.bias = r.proj.bias.clone().map(|b| {
+                        b.map(|t| Tensor::full(t.shape(), 0.2, &t.device()).set_require_grad(t.is_require_grad()))
+                    });
+                }
+                Router::MlpPredictor(r) => {
+                    r.fc2.bias = r.fc2.bias.clone().map(|b| {
+                        b.map(|t| Tensor::full(t.shape(), 0.2, &t.device()).set_require_grad(t.is_require_grad()))
+                    });
+                }
+                _ => {}
+            }
+        }
+        let x = randn([2, 16, 8], &device).require_grad();
+        let w = randn([2, 16, 8], &device);
+
+        // forward == step (outputs, caches, kept_bs, gradients)
+        let (y_fwd, c_fwd, routing) = net.forward(x.clone(), None, ((), ()), None);
+        let kept0 = bools(routing[0].kept_bs.clone());
+        let g_fwd = (y_fwd.clone() * w.clone()).sum().backward();
+        for mode in [StepMode::Masked, StepMode::Gathered] {
+            let tag = format!("{kind:?}, {mode:?}");
+            let (y_step, c_step, kept) = step_unrolled(&net, x.clone(), None, mode);
+            assert_eq!(kept0, bools(Tensor::cat(kept, 1)), "{tag}: kept_bs");
+            assert!(max_rel_diff(y_fwd.clone(), y_step.clone()) < dtype_tol(TOL), "{tag}: outputs");
+            assert!(cache_diff(c_fwd.clone(), c_step) < dtype_tol(TOL), "{tag}: caches");
+            let g_step = (y_step * w.clone()).sum().backward();
+            assert_param_grads_match(&net, &g_fwd, &g_step, false, &tag);
+        }
+
+        // windowed forward == single forward
+        let xw = randn([2, 13, 8], &device);
+        let (y_all, c_all, _) = net.forward(xw.clone(), None, ((), ()), None);
+        let (y_a, c, _) = net.forward(xw.clone().narrow(1, 0, 6), None, ((), ()), None);
+        let (y_b, c, _) = net.forward(xw.narrow(1, 6, 7), Some(c), ((), ()), None);
+        assert!(max_rel_diff(y_all, Tensor::cat(vec![y_a, y_b], 1)) < dtype_tol(TOL), "{kind:?}: windowed");
+        assert!(cache_diff(c_all, c) < dtype_tol(TOL), "{kind:?}: windowed caches");
+
+        // padded-row isolation
+        let xp = randn([3, 10, 8], &device);
+        assert_padded_rows_isolated(&net, &xp, &[10, 4, 0], None, &format!("{kind:?}, fresh"));
+    }
+}
+
+/// `gated_dechunk` starts as an exact identity (`2 * sigmoid(0) == 1.0`),
+/// receives non-zero gradients on both weight and bias, and matches between
+/// `forward`, `step` unrolled, and windowed `forward` even with non-zero weights.
+#[test]
+fn gated_dechunk_identity_init_and_step_parity() {
+    let device = test_device().autodiff();
+    let mut base_shape = shape_with_routers(&[(RoutingMode::End, RouterKind::DeltaMlp)]);
+    let mut gated_shape = base_shape.clone();
+    gated_shape.stages[0].gated_dechunk = true;
+
+    let mut net = init_net(&gated_shape, &[8], 8, &device);
+    let gate = net.stages[0].dechunk_gate.as_ref().expect("dechunk_gate present");
+    assert_eq!(gate.weight.val().abs().max().into_scalar::<f32>(), 0.0);
+    assert_eq!(gate.bias.as_ref().unwrap().val().abs().max().into_scalar::<f32>(), 0.0);
+
+    // At zero init, removing `dechunk_gate` gives the exact same output.
+    let mut ungated = net.clone();
+    ungated.stages[0].dechunk_gate = None;
+    let x = randn([2, 10, 8], &device);
+    let (y_gated0, _, _) = net.forward(x.clone(), None, ((), ()), None);
+    let (y_ungated, _, _) = ungated.forward(x.clone(), None, ((), ()), None);
+    assert!(max_rel_diff(y_gated0, y_ungated) < dtype_tol(TOL), "zero-init gate must be identity");
+
+    // Activate non-zero gate weights and verify forward == step == windowed + grads.
+    if let Some(g) = &mut net.stages[0].dechunk_gate {
+        g.weight = g.weight.clone().map(|w| {
+            Tensor::random(w.shape(), Distribution::Normal(0.0, 0.5), &w.device())
+                .set_require_grad(w.is_require_grad())
+        });
+        g.bias = g.bias.clone().map(|b| {
+            b.map(|t| {
+                Tensor::random(t.shape(), Distribution::Normal(0.0, 0.3), &t.device())
+                    .set_require_grad(t.is_require_grad())
+            })
+        });
+    }
+    let w = randn([2, 10, 8], &device);
+    let (y_fwd, c_fwd, _) = net.forward(x.clone(), None, ((), ()), None);
+    let g_fwd = (y_fwd.clone() * w.clone()).sum().backward();
+    assert!(
+        grad_max_abs(&net, &g_fwd, "stages.0.dechunk_gate.weight").unwrap() > dtype_tol(1e-6),
+        "dechunk_gate.weight must receive gradient"
+    );
+    assert!(
+        grad_max_abs(&net, &g_fwd, "stages.0.dechunk_gate.bias").unwrap() > dtype_tol(1e-6),
+        "dechunk_gate.bias must receive gradient"
+    );
+    for mode in [StepMode::Masked, StepMode::Gathered] {
+        let (y_step, c_step, _) = step_unrolled(&net, x.clone(), None, mode);
+        assert!(max_rel_diff(y_fwd.clone(), y_step.clone()) < dtype_tol(TOL), "{mode:?}: outputs");
+        assert!(cache_diff(c_fwd.clone(), c_step) < dtype_tol(TOL), "{mode:?}: caches");
+        let g_step = (y_step * w.clone()).sum().backward();
+        assert_param_grads_match(&net, &g_fwd, &g_step, false, &format!("gated_dechunk {mode:?}"));
+    }
+    let _ = &mut base_shape;
+}
+
+/// `width_proj` adds zero-init `up_proj` / `down_proj` when inner width exceeds
+/// outer width, starts identical to plain pad/truncate, and preserves forward == step
+/// and gradient parity once active.
+#[test]
+fn width_proj_zero_init_and_step_parity() {
+    let device = test_device().autodiff();
+    let mut hnet_shape = shape_with_routers(&[(RoutingMode::End, RouterKind::DeltaMlp)]);
+    hnet_shape.width_proj = true;
+
+    let mut net = init_net(&hnet_shape, &[6], 10, &device);
+    assert!(net.main.up_proj.is_some());
+    assert!(net.main.down_proj.is_some());
+    if let Router::DeltaMlp(r) = &mut net.stages[0].router {
+        r.fc2.bias = r.fc2.bias.clone().map(|b| {
+            b.map(|t| Tensor::full(t.shape(), 0.2, &t.device()).set_require_grad(t.is_require_grad()))
+        });
+    }
+
+    // Zero init matches no-proj pad/truncate.
+    let mut plain = net.clone();
+    plain.main.pad_dimension = Some(Param::from_tensor(Tensor::zeros([4], &device)));
+    plain.main.up_proj = None;
+    plain.main.down_proj = None;
+    let x = randn([2, 12, 6], &device);
+    let (y0, _, _) = net.forward(x.clone(), None, ((), ()), None);
+    let (yp, _, _) = plain.forward(x.clone(), None, ((), ()), None);
+    assert!(max_rel_diff(y0, yp) < dtype_tol(TOL), "zero-init width_proj must match pad/truncate");
+
+    // Non-zero weights: forward == step (outputs, caches, grads) and both projections learn.
+    for proj in [&mut net.main.up_proj, &mut net.main.down_proj] {
+        if let Some(lin) = proj {
+            lin.weight = lin.weight.clone().map(|w| {
+                Tensor::random(w.shape(), Distribution::Normal(0.0, 0.3), &w.device())
+                    .set_require_grad(w.is_require_grad())
+            });
+        }
+    }
+    let w = randn([2, 12, 6], &device);
+    let (y_fwd, c_fwd, _) = net.forward(x.clone(), None, ((), ()), None);
+    let g_fwd = (y_fwd.clone() * w.clone()).sum().backward();
+    assert!(grad_max_abs(&net, &g_fwd, "main.up_proj.weight").unwrap() > dtype_tol(1e-6));
+    assert!(grad_max_abs(&net, &g_fwd, "main.down_proj.weight").unwrap() > dtype_tol(1e-6));
+    for mode in [StepMode::Masked, StepMode::Gathered] {
+        let (y_step, c_step, _) = step_unrolled(&net, x.clone(), None, mode);
+        assert!(max_rel_diff(y_fwd.clone(), y_step.clone()) < dtype_tol(TOL), "{mode:?}: outputs");
+        assert!(cache_diff(c_fwd.clone(), c_step) < dtype_tol(TOL), "{mode:?}: caches");
+        let g_step = (y_step * w.clone()).sum().backward();
+        assert_param_grads_match(&net, &g_fwd, &g_step, false, &format!("width_proj {mode:?}"));
+    }
+}

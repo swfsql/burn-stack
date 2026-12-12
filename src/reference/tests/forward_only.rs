@@ -119,6 +119,8 @@ fn forward_only_network(net: LatentNetwork<RefBlock>) -> LatentNetwork<ForwardOn
 fn forward_only_stage(stage: HNetStage<RefBlock>) -> HNetStage<ForwardOnlyBlock> {
     let HNetStage {
         pad_dimension,
+        up_proj,
+        down_proj,
         encoder,
         encoder_norm,
         router,
@@ -127,11 +129,14 @@ fn forward_only_stage(stage: HNetStage<RefBlock>) -> HNetStage<ForwardOnlyBlock>
         downsample_grad,
         init_smooth,
         residual_proj,
+        dechunk_gate,
         decoder,
         decoder_norm,
     } = stage;
     HNetStage {
         pad_dimension,
+        up_proj,
+        down_proj,
         encoder: forward_only_stack(encoder),
         encoder_norm,
         router,
@@ -140,6 +145,7 @@ fn forward_only_stage(stage: HNetStage<RefBlock>) -> HNetStage<ForwardOnlyBlock>
         downsample_grad,
         init_smooth,
         residual_proj,
+        dechunk_gate,
         decoder: decoder.map(forward_only_stack),
         decoder_norm,
     }
@@ -147,8 +153,8 @@ fn forward_only_stage(stage: HNetStage<RefBlock>) -> HNetStage<ForwardOnlyBlock>
 
 /// `main` with the same weights, over its blocks with only the forward.
 fn forward_only_main(main: HNetMain<RefBlock>) -> HNetMain<ForwardOnlyBlock> {
-    let HNetMain { pad_dimension, layers, norm } = main;
-    HNetMain { pad_dimension, layers: forward_only_stack(layers), norm }
+    let HNetMain { pad_dimension, up_proj, down_proj, layers, norm } = main;
+    HNetMain { pad_dimension, up_proj, down_proj, layers: forward_only_stack(layers), norm }
 }
 
 /// `net` with the same weights, over its blocks with only the forward.

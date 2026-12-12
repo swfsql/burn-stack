@@ -114,13 +114,18 @@ mod tests;
 
 pub use cache::{HNetCaches, HNetStageCache};
 pub use network::HNetVocabNetwork;
-pub use routing::{CosineRouter, PredictorRouter, Router, RouterCache, RouterKind, Routing, RoutingMode};
+pub use routing::{
+    CosineRouter, DeltaMlpRouter, MlpPredictorRouter, PredictorRouter, Router, RouterCache, RouterKind,
+    Routing, RoutingMode, ScaledCosineRouter,
+};
 pub use shape::{HNetShape, HNetStageShape, HNetVocabShape};
 
 use crate::modules::{Block, CausalBlock, Layers, RmsNorm};
+use crate::utils::{downcast, upcast};
 use burn::module::Param;
 use burn::nn::Linear;
 use burn::prelude::*;
+use burn::tensor::activation::sigmoid;
 use cache::{gather_rows, merge_rows, select_rows};
 use smooth::{smooth, smooth_step};
 
@@ -157,8 +162,15 @@ pub enum DownsampleGrad {
 #[derive(Module, Debug)]
 pub struct HNetStage<E: Module> {
     /// The vector appended to the input at each position when this stage is
-    /// wider than its input (`None` at equal width, and at stage 0).
+    /// wider than its input (`None` at equal width, at stage 0, or when
+    /// `up_proj` is used).
     pub pad_dimension: Option<Param<Tensor<1>>>,
+    /// Optional learned residual widening projection `d_in → (d - d_in)`
+    /// (zero at init). Replaces `pad_dimension` when `width_proj` is enabled.
+    pub up_proj: Option<Linear>,
+    /// Optional learned residual narrowing projection `(d - d_in) → d_in`
+    /// (zero at init). Adds the extra channels back instead of discarding them.
+    pub down_proj: Option<Linear>,
     /// The encoder stack.
     pub encoder: Layers<E>,
     /// The final RMSNorm of the encoder.
@@ -181,6 +193,9 @@ pub struct HNetStage<E: Module> {
     /// `W_r`: the residual from the encoder output to the decoder input. Zero
     /// at init. `None` on a decoder-less stage.
     pub residual_proj: Option<Linear>,
+    /// Optional MGR-inspired input-dependent dechunk gate (`d → 2`, zero at
+    /// init so `2·σ(0) = 1.0`) scaling `(up, residual)` before combining.
+    pub dechunk_gate: Option<Linear>,
     /// The optional decoder stack (`None` on a decoder-less stage).
     pub decoder: Option<Layers<E>>,
     /// The final RMSNorm of the decoder (`None` on a decoder-less stage).
@@ -192,9 +207,15 @@ pub struct HNetStage<E: Module> {
 #[derive(Module, Debug)]
 pub struct HNetMain<M: Module> {
     /// The vector appended to the input at each position when the main stack
-    /// is wider than its input. `None` at equal width, and when the H-Net has
-    /// no stage.
+    /// is wider than its input. `None` at equal width, when the H-Net has
+    /// no stage, or when `up_proj` is used.
     pub pad_dimension: Option<Param<Tensor<1>>>,
+    /// Optional learned residual widening projection `d_in → (d - d_in)`
+    /// (zero at init).
+    pub up_proj: Option<Linear>,
+    /// Optional learned residual narrowing projection `(d - d_in) → d_in`
+    /// (zero at init).
+    pub down_proj: Option<Linear>,
     /// The layer stack.
     pub layers: Layers<M>,
     /// The final RMSNorm.
@@ -219,9 +240,17 @@ pub struct HNet<E: Module, M: Module> {
     pub smooth_scan_block: usize,
 }
 
-/// `x` with the vector `pad` appended at each position (on the last axis), or
-/// `x` when there is none.
-fn widen<const D: usize>(x: Tensor<D>, pad: &Option<Param<Tensor<1>>>) -> Tensor<D> {
+/// Widen `x` with either a learned `up_proj` (`[x, up_proj(x)]`) or the static
+/// `pad_dimension` vector, or return `x` unchanged when neither is present.
+fn widen<const D: usize>(
+    x: Tensor<D>,
+    pad: &Option<Param<Tensor<1>>>,
+    up_proj: Option<&Linear>,
+) -> Tensor<D> {
+    if let Some(proj) = up_proj {
+        let extra = proj.forward(x.clone());
+        return Tensor::cat(vec![x, extra], D - 1);
+    }
     let Some(pad) = pad else { return x };
     let pad = pad.val();
     let [extra] = pad.dims();
@@ -232,12 +261,37 @@ fn widen<const D: usize>(x: Tensor<D>, pad: &Option<Param<Tensor<1>>>) -> Tensor
     Tensor::cat(vec![x, pad.reshape(shape).expand(dims)], D - 1)
 }
 
-/// The first `width` columns of `x` (on the last axis).
-fn narrow_last<const D: usize>(x: Tensor<D>, width: usize) -> Tensor<D> {
-    match x.dims()[D - 1] == width {
-        true => x,
-        false => x.narrow(D - 1, 0, width),
+/// Project `x` back to `width` columns: either `x[..width] + down_proj(x[width..])`
+/// when `down_proj` is present, or `x[..width]`.
+fn narrow_last<const D: usize>(x: Tensor<D>, width: usize, down_proj: Option<&Linear>) -> Tensor<D> {
+    let d = x.dims()[D - 1];
+    if d == width {
+        return x;
     }
+    let head = x.clone().narrow(D - 1, 0, width);
+    match down_proj {
+        Some(proj) => head + proj.forward(x.narrow(D - 1, width, d - width)),
+        None => head,
+    }
+}
+
+/// Apply optional MGR-inspired input-dependent dechunk gates `2·σ(W_g x̂ + b_g)`
+/// to `(up, residual)` before combining. At init (`W_g = 0, b_g = 0`), both
+/// gates equal `1.0`.
+fn apply_dechunk_gate(
+    gate: Option<&Linear>,
+    xh_bsd: &Tensor<3>,
+    up_bsd: Tensor<3>,
+    residual_bsd: Tensor<3>,
+) -> (Tensor<3>, Tensor<3>) {
+    let Some(gate) = gate else {
+        return (up_bsd, residual_bsd);
+    };
+    let (logits, dtype) = upcast(gate.forward(xh_bsd.clone()));
+    let gates = downcast(sigmoid(logits) * 2.0, dtype);
+    let g_up = gates.clone().narrow(2, 0, 1);
+    let g_res = gates.narrow(2, 1, 1);
+    (up_bsd * g_up, residual_bsd * g_res)
 }
 
 /// The dechunked output: `STE(c) · up + residual`, with `c = p` where `b`,
@@ -312,7 +366,7 @@ where
         options: M::Options,
         pad_bs: Option<Tensor<2, Bool>>,
     ) -> (Tensor<3>, Vec<M::Cache>) {
-        let x_bsd = widen(x_bsd, &self.pad_dimension);
+        let x_bsd = widen(x_bsd, &self.pad_dimension, self.up_proj.as_ref());
         let (y_bsd, caches) = self.layers.forward(x_bsd, caches, options, None, pad_bs);
         (self.norm.forward(y_bsd), caches)
     }
@@ -326,7 +380,7 @@ where
     ) -> (Tensor<3>, Vec<M::Cache>) {
         let [_batch, _sequence, d_in] = x_bsd.dims();
         let (y_bsd, caches) = self.forward_full(x_bsd, caches, options, pad_bs);
-        (narrow_last(y_bsd, d_in), caches)
+        (narrow_last(y_bsd, d_in, self.down_proj.as_ref()), caches)
     }
 }
 
@@ -336,9 +390,9 @@ where
 {
     fn step(&self, x_bd: Tensor<2>, caches: Vec<M::Cache>) -> (Tensor<2>, Vec<M::Cache>) {
         let [_batch, d_in] = x_bd.dims();
-        let x_bd = widen(x_bd, &self.pad_dimension);
+        let x_bd = widen(x_bd, &self.pad_dimension, self.up_proj.as_ref());
         let (y_bd, caches) = self.layers.step(x_bd, Some(caches), None);
-        (narrow_last(self.norm.forward(y_bd), d_in), caches)
+        (narrow_last(self.norm.forward(y_bd), d_in, self.down_proj.as_ref()), caches)
     }
 }
 
@@ -460,7 +514,7 @@ where
         };
 
         // Encode.
-        let x_bsd = widen(x_bsd, &stage.pad_dimension);
+        let x_bsd = widen(x_bsd, &stage.pad_dimension, stage.up_proj.as_ref());
         let (xh_bsd, enc) = stage.encoder.forward(x_bsd, enc, enc_options, None, pad_bs.cloned());
         let xh_bsd = stage.encoder_norm.forward(xh_bsd);
 
@@ -643,7 +697,7 @@ where
             routing.extend((s + 1..self.stages.len()).map(|_| Routing::absent(batch, &device)));
             (down.carry_bd.unsqueeze_dim(1), rest)
         } else {
-            let x_inner_bkd = chunk::gather_positions(down.xh_bsd, down.plan.src_bk.clone());
+            let x_inner_bkd = chunk::gather_positions(down.xh_bsd.clone(), down.plan.src_bk.clone());
             let (z_inner_bkd, rest) = self.forward_from(
                 s + 1,
                 x_inner_bkd,
@@ -669,11 +723,13 @@ where
         let up_bsd = chunk::upsample(z_all_bkd, down.plan.upto_bs);
 
         // Dechunk, then decode.
+        let (up_bsd, residual_bsd) =
+            apply_dechunk_gate(stage.dechunk_gate.as_ref(), &down.xh_bsd, up_bsd, residual_bsd);
         let z_bsd = confident(up_bsd, down.p_bs, down.b_bs, residual_bsd);
         let decoder = stage.decoder.as_ref().expect("decoder stage has decoder");
         let decoder_norm = stage.decoder_norm.as_ref().expect("decoder stage has decoder_norm");
         let (y_bsd, dec) = decoder.forward(z_bsd, down.dec, options.0.clone(), None, pad_bs);
-        let y_bsd = narrow_last(decoder_norm.forward(y_bsd), d_in);
+        let y_bsd = narrow_last(decoder_norm.forward(y_bsd), d_in, stage.down_proj.as_ref());
 
         let mut caches = rest;
         caches.stages.insert(
@@ -744,7 +800,7 @@ where
         let head = rest.stages.remove(0);
 
         // Encode.
-        let x_bd = widen(x_bd, &stage.pad_dimension);
+        let x_bd = widen(x_bd, &stage.pad_dimension, stage.up_proj.as_ref());
         let (xh_bd, enc) = stage.encoder.step(x_bd, Some(head.encoder), None);
         let xh_bd = stage.encoder_norm.forward(xh_bd);
         let residual_proj = stage.residual_proj.as_ref().expect("decoder stage has residual_proj");
@@ -769,7 +825,7 @@ where
         let first = routing.len();
         let (z_bd, mut rest) = match mode {
             StepMode::Masked => {
-                let (z_bd, new) = self.step_from(s + 1, xh_bd, rest.clone(), mode, false, routing);
+                let (z_bd, new) = self.step_from(s + 1, xh_bd.clone(), rest.clone(), mode, false, routing);
                 (z_bd, select_rows(rest, new, &b_b))
             }
             StepMode::Gathered => {
@@ -794,7 +850,7 @@ where
                         })
                         .collect();
                     let map_b = Tensor::<1, Int>::from_data(TensorData::new(map, [batch]), &device);
-                    let x_sub_rd = xh_bd.select(0, idx_r.clone());
+                    let x_sub_rd = xh_bd.clone().select(0, idx_r.clone());
                     let rest_sub = gather_rows(rest.clone(), &idx_r);
                     let mut sub_routing = Vec::new();
                     let (z_sub_rd, rest_sub) =
@@ -813,17 +869,23 @@ where
 
         // Smooth, dechunk, decode.
         let zbar_bd = smooth_step(z_bd, p_b.clone(), b_b.clone(), carry_bd);
-        let z_bd = confident(
+        let (up_b1d, res_b1d) = apply_dechunk_gate(
+            stage.dechunk_gate.as_ref(),
+            &xh_bd.unsqueeze_dim(1),
             zbar_bd.clone().unsqueeze_dim(1),
+            residual_bd.unsqueeze_dim(1),
+        );
+        let z_bd = confident(
+            up_b1d,
             p_b.reshape([batch, 1]),
             b_b.reshape([batch, 1]),
-            residual_bd.unsqueeze_dim(1),
+            res_b1d,
         )
         .squeeze_dim(1);
         let decoder = stage.decoder.as_ref().expect("decoder stage has decoder");
         let decoder_norm = stage.decoder_norm.as_ref().expect("decoder stage has decoder_norm");
         let (y_bd, dec) = decoder.step(z_bd, Some(head.decoder), None);
-        let y_bd = narrow_last(decoder_norm.forward(y_bd), d_in);
+        let y_bd = narrow_last(decoder_norm.forward(y_bd), d_in, stage.down_proj.as_ref());
 
         rest.stages.insert(0, HNetStageCache { encoder: enc, router, smooth_bd: zbar_bd, decoder: dec });
         (y_bd, rest)

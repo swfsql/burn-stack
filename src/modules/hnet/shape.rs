@@ -59,6 +59,10 @@ pub struct HNetStageShape {
     /// when `decoder` is `Some`.
     #[config(default = "DownsampleGrad::None")]
     pub downsample_grad: DownsampleGrad,
+    /// Enable an MGR-inspired input-dependent dechunk gate (`d → 2`, zero at
+    /// init so `2·σ(0) = 1.0`) scaling `(up, residual)` before combining.
+    #[config(default = false)]
+    pub gated_dechunk: bool,
 }
 
 impl HNetStageShape {
@@ -81,6 +85,11 @@ pub struct HNetShape {
     /// See [`HNet::smooth_scan_block`].
     #[config(default = 64)]
     pub smooth_scan_block: usize,
+    /// Use zero-initialized residual width projections (`up_proj` / `down_proj`)
+    /// instead of static `pad_dimension` + channel truncation when an inner
+    /// stack is wider than its outer stage.
+    #[config(default = false)]
+    pub width_proj: bool,
 }
 
 /// The residual branches of a stack (for the init rescale).
@@ -142,10 +151,28 @@ impl HNetShape {
             );
         }
         let (depths, main_depth) = self.residual_depths();
-        let pad_dimension = |d_in: Option<usize>, d: usize| {
-            let d_in = d_in?;
+        let zero_linear = |in_dim: usize, out_dim: usize, with_bias: bool| {
+            let mut linear = LinearConfig::new(in_dim, out_dim).with_bias(with_bias).init(device);
+            linear.weight = linear.weight.map(|w| w.zeros_like().set_require_grad(w.is_require_grad()));
+            linear.bias = linear
+                .bias
+                .map(|b| b.map(|t| t.zeros_like().set_require_grad(t.is_require_grad())));
+            linear
+        };
+        let width_transition = |d_in: Option<usize>, d: usize| {
+            let Some(d_in) = d_in else {
+                return (None, None, None);
+            };
             assert!(d >= d_in, "the H-Net widths must not decrease inward: {d_in} → {d}");
-            (d > d_in).then(|| Param::from_tensor(Tensor::zeros([d - d_in], device)))
+            if d == d_in {
+                return (None, None, None);
+            }
+            let extra = d - d_in;
+            if self.width_proj {
+                (None, Some(zero_linear(d_in, extra, true)), Some(zero_linear(extra, d_in, false)))
+            } else {
+                (Some(Param::from_tensor(Tensor::zeros([extra], device))), None, None)
+            }
         };
         let mut d_in = None;
         let stages = self
@@ -155,31 +182,34 @@ impl HNetShape {
             .zip(depths)
             .enumerate()
             .map(|(s, ((shape, block), depth))| {
+                let needs_end = matches!(
+                    shape.router_kind,
+                    RouterKind::Predictor | RouterKind::LinearPredictor | RouterKind::MlpPredictor
+                );
                 assert!(
-                    shape.router_kind != RouterKind::Predictor || shape.routing_mode == RoutingMode::End,
-                    "stage {s}: RouterKind::Predictor requires RoutingMode::End",
+                    !needs_end || shape.routing_mode == RoutingMode::End,
+                    "stage {s}: {:?} requires RoutingMode::End",
+                    shape.router_kind,
                 );
                 assert!(
                     shape.decoder.is_none() || shape.downsample_grad == DownsampleGrad::None,
                     "stage {s}: non-None DownsampleGrad requires a decoder-less stage",
                 );
                 let d = block.d_model();
-                let (residual_proj, decoder, decoder_norm) = match &shape.decoder {
-                    Some(dec_shape) => {
-                        let mut residual_proj = LinearConfig::new(d, d).init(device);
-                        // `Param::map` reads the flag again from the tensor that it gets.
-                        residual_proj.weight =
-                            residual_proj.weight.map(|w| w.zeros_like().set_require_grad(w.is_require_grad()));
-                        (
-                            Some(residual_proj),
-                            Some(init_stack(dec_shape, block, depth, &format!("decoder {s}"), device)),
-                            Some(RmsNormConfig::new(d).init(device)),
-                        )
-                    }
-                    None => (None, None, None),
+                let (pad_dimension, up_proj, down_proj) = width_transition(d_in, d);
+                let (residual_proj, dechunk_gate, decoder, decoder_norm) = match &shape.decoder {
+                    Some(dec_shape) => (
+                        Some(zero_linear(d, d, true)),
+                        shape.gated_dechunk.then(|| zero_linear(d, 2, true)),
+                        Some(init_stack(dec_shape, block, depth, &format!("decoder {s}"), device)),
+                        Some(RmsNormConfig::new(d).init(device)),
+                    ),
+                    None => (None, None, None, None),
                 };
                 let stage = HNetStage {
-                    pad_dimension: pad_dimension(d_in, d),
+                    pad_dimension,
+                    up_proj,
+                    down_proj,
                     encoder: init_stack(&shape.encoder, block, depth, &format!("encoder {s}"), device),
                     encoder_norm: RmsNormConfig::new(d).init(device),
                     router: Router::init(shape.router_kind, d, device),
@@ -190,6 +220,7 @@ impl HNetShape {
                         .learnable_init_smooth
                         .then(|| Param::from_tensor(Tensor::zeros([d], device))),
                     residual_proj,
+                    dechunk_gate,
                     decoder,
                     decoder_norm,
                 };
@@ -198,10 +229,13 @@ impl HNetShape {
             })
             .collect();
         let d = main_block.d_model();
+        let (main_pad, main_up, main_down) = width_transition(d_in, d);
         HNet {
             stages,
             main: HNetMain {
-                pad_dimension: pad_dimension(d_in, d),
+                pad_dimension: main_pad,
+                up_proj: main_up,
+                down_proj: main_down,
                 layers: init_stack(&self.main, main_block, main_depth, "main stack", device),
                 norm: RmsNormConfig::new(d).init(device),
             },

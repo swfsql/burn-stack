@@ -34,9 +34,10 @@
 //! a sequence where the previous call stopped.
 
 use crate::utils::{div_eps, downcast, upcast};
+use burn::module::Param;
 use burn::nn::{Linear, LinearConfig};
 use burn::prelude::*;
-use burn::tensor::activation::sigmoid;
+use burn::tensor::activation::{sigmoid, silu};
 
 /// Paired routing mode of an H-Net stage (ADR-0014).
 ///
@@ -61,6 +62,22 @@ pub enum RouterKind {
     /// Single-position linear predictor (`d_model → 1`, bias enabled, zero at
     /// init) followed by sigmoid over `x̂ₜ`. Requires [`RoutingMode::End`].
     Predictor,
+    /// Adjacent-position cosine distance through a learnable temperature and
+    /// bias followed by sigmoid: `σ(scale · (1 − cos(W_q x̂ₜ₋₁, W_k x̂ₜ)) + bias)`.
+    /// Starts near `p ≈ 0.27` with sharp sigmoid saturation.
+    ScaledCosine,
+    /// Single-position linear predictor (`d_model → 1`, random weight init,
+    /// `bias = −1.0`) followed by sigmoid over `x̂ₜ`. Requires
+    /// [`RoutingMode::End`].
+    LinearPredictor,
+    /// Single-position 2-layer SiLU MLP (`d_model → max(d_model/2, 16) → 1`,
+    /// random weight init, final `bias = −0.4`) followed by sigmoid over `x̂ₜ`.
+    /// Requires [`RoutingMode::End`].
+    MlpPredictor,
+    /// Two-position 2-layer SiLU MLP reading both `x̂ₜ` and `x̂ₜ − x̂ₜ₋₁`
+    /// (`d_model → max(d_model/2, 16) → 1`, final `bias = −0.4`) followed by
+    /// sigmoid. Combines unary end-token cues with adjacent-step change cues.
+    DeltaMlp,
 }
 
 /// Adjacent-position cosine-distance router: two `d_model × d_model` maps, no
@@ -162,6 +179,17 @@ impl PredictorRouter {
         Self { proj }
     }
 
+    /// A predictor router with Burn's default linear weight init and a fixed
+    /// negative bias (`-1.0`) so initial boundary probabilities spread smoothly
+    /// around ~0.27 without triggering a step-0/step-1 100% spike.
+    pub fn init_biased(d_model: usize, init_bias: f32, device: &Device) -> Self {
+        let mut proj = LinearConfig::new(d_model, 1).with_bias(true).init(device);
+        proj.bias = proj.bias.map(|b| {
+            b.map(|t| Tensor::full(t.dims(), init_bias, &t.device()).set_require_grad(t.is_require_grad()))
+        });
+        Self { proj }
+    }
+
     fn probs(&self, x_bsd: Tensor<3>) -> Tensor<2> {
         let [batch, sequence, _d_model] = x_bsd.dims();
         sigmoid_f32(self.proj.forward(x_bsd).reshape([batch, sequence]))
@@ -173,14 +201,215 @@ impl PredictorRouter {
     }
 }
 
+/// Temperature-scaled and biased cosine router:
+/// `pₜ = σ(scale · (1 − cos(W_q x̂ₜ₋₁, W_k x̂ₜ)) + bias)`.
+#[derive(Module, Debug)]
+pub struct ScaledCosineRouter {
+    /// The map of the previous position (`W_q`), identity at init.
+    pub q_proj: Linear,
+    /// The map of the current position (`W_k`), identity at init.
+    pub k_proj: Linear,
+    /// Learnable temperature `scale` (`[1]`), initialized to `4.0`.
+    pub scale: Param<Tensor<1>>,
+    /// Learnable threshold `bias` (`[1]`), initialized to `-4.8`.
+    pub bias: Param<Tensor<1>>,
+}
+
+impl ScaledCosineRouter {
+    /// A scaled-cosine router of width `d_model`.
+    pub fn init(d_model: usize, device: &Device) -> Self {
+        let base = CosineRouter::init(d_model, device);
+        Self {
+            q_proj: base.q_proj,
+            k_proj: base.k_proj,
+            scale: Param::from_tensor(Tensor::full([1], 4.0f32, device)),
+            bias: Param::from_tensor(Tensor::full([1], -4.2f32, device)),
+        }
+    }
+
+    fn logit_to_prob<const D: usize>(&self, dist: Tensor<D>) -> Tensor<D> {
+        // `dist` is `0.5 * (1 - cos)` in `[0, 1]`, so `2 * dist = 1 - cos` in `[0, 2]`.
+        let (dist, dtype) = upcast(dist);
+        let (scale, _) = upcast(self.scale.val());
+        let (bias, _) = upcast(self.bias.val());
+        let mut shape = [1usize; D];
+        let _ = &mut shape;
+        let logits = dist * (scale.reshape(shape) * 2.0) + bias.reshape(shape);
+        downcast(sigmoid(logits), dtype)
+    }
+
+    fn probs(
+        &self,
+        x_bsd: Tensor<3>,
+        last_bd: &Tensor<2>,
+        seen_b: &Tensor<1>,
+        mode: RoutingMode,
+    ) -> Tensor<2> {
+        let [batch, sequence, _d_model] = x_bsd.dims();
+        let cached_b1d = last_bd.clone().unsqueeze_dim(1);
+        let prev_bsd = match sequence {
+            1 => cached_b1d,
+            _ => Tensor::cat(vec![cached_b1d, x_bsd.clone().narrow(1, 0, sequence - 1)], 1),
+        };
+        let dist_bs = cos_distance(self.q_proj.forward(prev_bsd), self.k_proj.forward(x_bsd));
+        let p_bs = self.logit_to_prob(dist_bs);
+        match mode {
+            RoutingMode::Start => {
+                let fresh_b1 = seen_b.clone().lower_elem(0.5).reshape([batch, 1]);
+                let first_bs = Tensor::<1, Int>::arange(0..sequence as i64, &p_bs.device())
+                    .reshape([1, sequence])
+                    .equal_elem(0)
+                    .expand([batch, sequence]);
+                let force_bs = first_bs.bool_and(fresh_b1.expand([batch, sequence]));
+                p_bs.mask_fill(force_bs, 1.0)
+            }
+            RoutingMode::End => p_bs,
+        }
+    }
+
+    fn step_prob(
+        &self,
+        x_bd: Tensor<2>,
+        last_bd: &Tensor<2>,
+        seen_b: &Tensor<1>,
+        mode: RoutingMode,
+    ) -> Tensor<1> {
+        let dist_bs = cos_distance(
+            self.q_proj.forward(last_bd.clone()).unsqueeze_dim(1),
+            self.k_proj.forward(x_bd).unsqueeze_dim(1),
+        );
+        let [batch, 1] = dist_bs.dims() else { unreachable!() };
+        let p_b = self.logit_to_prob(dist_bs.reshape([batch]));
+        match mode {
+            RoutingMode::Start => {
+                let fresh_b = seen_b.clone().lower_elem(0.5);
+                p_b.mask_fill(fresh_b, 1.0)
+            }
+            RoutingMode::End => p_b,
+        }
+    }
+}
+
+/// Single-position 2-layer SiLU MLP predictor router:
+/// `pₜ = σ(W₂ · SiLU(W₁ x̂ₜ + b₁) + b₂)`.
+#[derive(Module, Debug)]
+pub struct MlpPredictorRouter {
+    /// First projection `d_model → d_hidden`.
+    pub fc1: Linear,
+    /// Second projection `d_hidden → 1` (`bias = -1.0` at init).
+    pub fc2: Linear,
+}
+
+impl MlpPredictorRouter {
+    /// A 2-layer SiLU MLP router of width `d_model` with hidden size
+    /// `max(d_model / 2, 16)` and initial output bias `-0.4`.
+    pub fn init(d_model: usize, device: &Device) -> Self {
+        let d_hidden = (d_model / 2).max(16);
+        let fc1 = LinearConfig::new(d_model, d_hidden).with_bias(true).init(device);
+        let mut fc2 = LinearConfig::new(d_hidden, 1).with_bias(true).init(device);
+        fc2.bias = fc2.bias.map(|b| {
+            b.map(|t| Tensor::full(t.dims(), -0.4f32, &t.device()).set_require_grad(t.is_require_grad()))
+        });
+        Self { fc1, fc2 }
+    }
+
+    fn probs(&self, x_bsd: Tensor<3>) -> Tensor<2> {
+        let [batch, sequence, _d_model] = x_bsd.dims();
+        let h = silu(self.fc1.forward(x_bsd));
+        sigmoid_f32(self.fc2.forward(h).reshape([batch, sequence]))
+    }
+
+    fn step_prob(&self, x_bd: Tensor<2>) -> Tensor<1> {
+        let [batch, _d_model] = x_bd.dims();
+        let h = silu(self.fc1.forward(x_bd));
+        sigmoid_f32(self.fc2.forward(h).reshape([batch]))
+    }
+}
+
+/// Two-position 2-layer SiLU MLP router over `x̂ₜ` and `x̂ₜ − x̂ₜ₋₁`:
+/// `pₜ = σ(W₂ · SiLU(W_curr x̂ₜ + W_delta (x̂ₜ − x̂ₜ₋₁) + b₁) + b₂)`.
+#[derive(Module, Debug)]
+pub struct DeltaMlpRouter {
+    /// Current-position projection `d_model → d_hidden` (with bias).
+    pub fc_curr: Linear,
+    /// Adjacent-difference projection `d_model → d_hidden` (no bias).
+    pub fc_delta: Linear,
+    /// Output projection `d_hidden → 1` (`bias = -0.4` at init).
+    pub fc2: Linear,
+}
+
+impl DeltaMlpRouter {
+    /// A delta-MLP router of width `d_model` with hidden size
+    /// `max(d_model / 2, 16)` and initial output bias `-0.4`.
+    pub fn init(d_model: usize, device: &Device) -> Self {
+        let d_hidden = (d_model / 2).max(16);
+        let fc_curr = LinearConfig::new(d_model, d_hidden).with_bias(true).init(device);
+        let fc_delta = LinearConfig::new(d_model, d_hidden).with_bias(false).init(device);
+        let mut fc2 = LinearConfig::new(d_hidden, 1).with_bias(true).init(device);
+        fc2.bias = fc2.bias.map(|b| {
+            b.map(|t| Tensor::full(t.dims(), -0.4f32, &t.device()).set_require_grad(t.is_require_grad()))
+        });
+        Self { fc_curr, fc_delta, fc2 }
+    }
+
+    fn probs(
+        &self,
+        x_bsd: Tensor<3>,
+        last_bd: &Tensor<2>,
+        seen_b: &Tensor<1>,
+        mode: RoutingMode,
+    ) -> Tensor<2> {
+        let [batch, sequence, _d_model] = x_bsd.dims();
+        let cached_b1d = last_bd.clone().unsqueeze_dim(1);
+        let prev_bsd = match sequence {
+            1 => cached_b1d,
+            _ => Tensor::cat(vec![cached_b1d, x_bsd.clone().narrow(1, 0, sequence - 1)], 1),
+        };
+        let delta_bsd = x_bsd.clone() - prev_bsd;
+        let h = silu(self.fc_curr.forward(x_bsd) + self.fc_delta.forward(delta_bsd));
+        let p_bs = sigmoid_f32(self.fc2.forward(h).reshape([batch, sequence]));
+        match mode {
+            RoutingMode::Start => {
+                let fresh_b1 = seen_b.clone().lower_elem(0.5).reshape([batch, 1]);
+                let first_bs = Tensor::<1, Int>::arange(0..sequence as i64, &p_bs.device())
+                    .reshape([1, sequence])
+                    .equal_elem(0)
+                    .expand([batch, sequence]);
+                let force_bs = first_bs.bool_and(fresh_b1.expand([batch, sequence]));
+                p_bs.mask_fill(force_bs, 1.0)
+            }
+            RoutingMode::End => p_bs,
+        }
+    }
+
+    fn step_prob(
+        &self,
+        x_bd: Tensor<2>,
+        last_bd: &Tensor<2>,
+        seen_b: &Tensor<1>,
+        mode: RoutingMode,
+    ) -> Tensor<1> {
+        let [batch, _d_model] = x_bd.dims();
+        let delta_bd = x_bd.clone() - last_bd.clone();
+        let h = silu(self.fc_curr.forward(x_bd) + self.fc_delta.forward(delta_bd));
+        let p_b = sigmoid_f32(self.fc2.forward(h).reshape([batch]));
+        match mode {
+            RoutingMode::Start => {
+                let fresh_b = seen_b.clone().lower_elem(0.5);
+                p_b.mask_fill(fresh_b, 1.0)
+            }
+            RoutingMode::End => p_b,
+        }
+    }
+}
+
 /// Element-wise `sigmoid`, computed in f32 when the input is f16/bf16.
 fn sigmoid_f32<const D: usize>(logits: Tensor<D>) -> Tensor<D> {
     let (logits, dtype) = upcast(logits);
     downcast(sigmoid(logits), dtype)
 }
 
-/// The routing module of an H-Net stage: adjacent-position cosine distance or
-/// a single-position predictor.
+/// The routing module of an H-Net stage.
 #[allow(clippy::large_enum_variant)]
 #[derive(Module, Debug)]
 pub enum Router {
@@ -188,6 +417,12 @@ pub enum Router {
     Cosine(CosineRouter),
     /// Single-position linear predictor with sigmoid over `x̂ₜ`.
     Predictor(PredictorRouter),
+    /// Temperature-scaled and biased cosine distance with sigmoid.
+    ScaledCosine(ScaledCosineRouter),
+    /// Single-position 2-layer SiLU MLP predictor with sigmoid over `x̂ₜ`.
+    MlpPredictor(MlpPredictorRouter),
+    /// Two-position 2-layer SiLU MLP over `x̂ₜ` and `x̂ₜ − x̂ₜ₋₁`.
+    DeltaMlp(DeltaMlpRouter),
 }
 
 impl Router {
@@ -196,6 +431,12 @@ impl Router {
         match kind {
             RouterKind::Cosine => Self::Cosine(CosineRouter::init(d_model, device)),
             RouterKind::Predictor => Self::Predictor(PredictorRouter::init(d_model, device)),
+            RouterKind::ScaledCosine => Self::ScaledCosine(ScaledCosineRouter::init(d_model, device)),
+            RouterKind::LinearPredictor => {
+                Self::Predictor(PredictorRouter::init_biased(d_model, -0.4, device))
+            }
+            RouterKind::MlpPredictor => Self::MlpPredictor(MlpPredictorRouter::init(d_model, device)),
+            RouterKind::DeltaMlp => Self::DeltaMlp(DeltaMlpRouter::init(d_model, device)),
         }
     }
 
@@ -204,6 +445,9 @@ impl Router {
         match self {
             Self::Cosine(_) => RouterKind::Cosine,
             Self::Predictor(_) => RouterKind::Predictor,
+            Self::ScaledCosine(_) => RouterKind::ScaledCosine,
+            Self::MlpPredictor(_) => RouterKind::MlpPredictor,
+            Self::DeltaMlp(_) => RouterKind::DeltaMlp,
         }
     }
 
@@ -221,9 +465,19 @@ impl Router {
             (Self::Cosine(cosine), RouterCache::Cosine { last_bd, seen_b }) => {
                 cosine.probs(x_bsd, last_bd, seen_b, mode)
             }
+            (Self::ScaledCosine(cosine), RouterCache::Cosine { last_bd, seen_b }) => {
+                cosine.probs(x_bsd, last_bd, seen_b, mode)
+            }
             (Self::Predictor(pred), RouterCache::Predictor) => {
                 assert_eq!(mode, RoutingMode::End, "RouterKind::Predictor requires RoutingMode::End");
                 pred.probs(x_bsd)
+            }
+            (Self::MlpPredictor(pred), RouterCache::Predictor) => {
+                assert_eq!(mode, RoutingMode::End, "RouterKind::MlpPredictor requires RoutingMode::End");
+                pred.probs(x_bsd)
+            }
+            (Self::DeltaMlp(router), RouterCache::Cosine { last_bd, seen_b }) => {
+                router.probs(x_bsd, last_bd, seen_b, mode)
             }
             _ => panic!("the router and its cache differ in router kind"),
         }
@@ -235,9 +489,19 @@ impl Router {
             (Self::Cosine(cosine), RouterCache::Cosine { last_bd, seen_b }) => {
                 cosine.step_prob(x_bd, last_bd, seen_b, mode)
             }
+            (Self::ScaledCosine(cosine), RouterCache::Cosine { last_bd, seen_b }) => {
+                cosine.step_prob(x_bd, last_bd, seen_b, mode)
+            }
             (Self::Predictor(pred), RouterCache::Predictor) => {
                 assert_eq!(mode, RoutingMode::End, "RouterKind::Predictor requires RoutingMode::End");
                 pred.step_prob(x_bd)
+            }
+            (Self::MlpPredictor(pred), RouterCache::Predictor) => {
+                assert_eq!(mode, RoutingMode::End, "RouterKind::MlpPredictor requires RoutingMode::End");
+                pred.step_prob(x_bd)
+            }
+            (Self::DeltaMlp(router), RouterCache::Cosine { last_bd, seen_b }) => {
+                router.step_prob(x_bd, last_bd, seen_b, mode)
             }
             _ => panic!("the router and its cache differ in router kind"),
         }
@@ -282,11 +546,13 @@ impl RouterCache {
     /// The state of `batch` rows that saw no token, for `kind`.
     pub fn zeros(kind: RouterKind, batch: usize, d_model: usize, device: &Device) -> Self {
         match kind {
-            RouterKind::Cosine => Self::Cosine {
+            RouterKind::Cosine | RouterKind::ScaledCosine | RouterKind::DeltaMlp => Self::Cosine {
                 last_bd: Tensor::zeros([batch, d_model], device),
                 seen_b: Tensor::zeros([batch], device),
             },
-            RouterKind::Predictor => Self::Predictor,
+            RouterKind::Predictor | RouterKind::LinearPredictor | RouterKind::MlpPredictor => {
+                Self::Predictor
+            }
         }
     }
 
