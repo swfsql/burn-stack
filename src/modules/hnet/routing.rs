@@ -67,8 +67,8 @@ pub enum RouterKind {
     /// Starts near `p ≈ 0.27` with sharp sigmoid saturation.
     ScaledCosine,
     /// Single-position linear predictor (`d_model → 1`, random weight init,
-    /// `bias = −1.0`) followed by sigmoid over `x̂ₜ`. Requires
-    /// [`RoutingMode::End`].
+    /// `bias = −0.4`, so `σ(−0.4) ≈ 0.40`) followed by sigmoid over `x̂ₜ`.
+    /// Requires [`RoutingMode::End`].
     LinearPredictor,
     /// Single-position 2-layer SiLU MLP (`d_model → max(d_model/2, 16) → 1`,
     /// random weight init, final `bias = −0.4`) followed by sigmoid over `x̂ₜ`.
@@ -179,9 +179,10 @@ impl PredictorRouter {
         Self { proj }
     }
 
-    /// A predictor router with Burn's default linear weight init and a fixed
-    /// negative bias (`-1.0`) so initial boundary probabilities spread smoothly
-    /// around ~0.27 without triggering a step-0/step-1 100% spike.
+    /// A predictor router with Burn's default linear weight init and the fixed
+    /// bias `init_bias`. [`RouterKind::LinearPredictor`] uses `-0.4`, so the
+    /// initial boundary probabilities spread around `σ(-0.4) ≈ 0.40`, with no
+    /// 100% spike at step 0 or step 1.
     pub fn init_biased(d_model: usize, init_bias: f32, device: &Device) -> Self {
         let mut proj = LinearConfig::new(d_model, 1).with_bias(true).init(device);
         proj.bias = proj.bias.map(|b| {
@@ -211,7 +212,7 @@ pub struct ScaledCosineRouter {
     pub k_proj: Linear,
     /// Learnable temperature `scale` (`[1]`), initialized to `4.0`.
     pub scale: Param<Tensor<1>>,
-    /// Learnable threshold `bias` (`[1]`), initialized to `-4.8`.
+    /// Learnable threshold `bias` (`[1]`), initialized to `-4.2`.
     pub bias: Param<Tensor<1>>,
 }
 
@@ -296,7 +297,7 @@ impl ScaledCosineRouter {
 pub struct MlpPredictorRouter {
     /// First projection `d_model → d_hidden`.
     pub fc1: Linear,
-    /// Second projection `d_hidden → 1` (`bias = -1.0` at init).
+    /// Second projection `d_hidden → 1` (`bias = -0.4` at init).
     pub fc2: Linear,
 }
 

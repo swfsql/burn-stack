@@ -2289,6 +2289,15 @@ fn gated_dechunk_identity_init_and_step_parity() {
     gated_shape.stages[0].gated_dechunk = true;
 
     let mut net = init_net(&gated_shape, &[8], 8, &device);
+    // A router bias of 0.2 (`σ(0.2) ≈ 0.55`, as in the router-kind test) makes
+    // the stage keep positions. At the init bias (-0.4), the stage can keep no
+    // position. Then the main stack does not run in `forward`, and the masked
+    // step gives it a zero gradient that `forward` does not give.
+    if let Router::DeltaMlp(r) = &mut net.stages[0].router {
+        r.fc2.bias = r.fc2.bias.clone().map(|b| {
+            b.map(|t| Tensor::full(t.shape(), 0.2, &t.device()).set_require_grad(t.is_require_grad()))
+        });
+    }
     let gate = net.stages[0].dechunk_gate.as_ref().expect("dechunk_gate present");
     assert_eq!(gate.weight.val().abs().max().into_scalar::<f32>(), 0.0);
     assert_eq!(gate.bias.as_ref().unwrap().val().abs().max().into_scalar::<f32>(), 0.0);
@@ -2315,7 +2324,8 @@ fn gated_dechunk_identity_init_and_step_parity() {
         });
     }
     let w = randn([2, 10, 8], &device);
-    let (y_fwd, c_fwd, _) = net.forward(x.clone(), None, ((), ()), None);
+    let (y_fwd, c_fwd, routing) = net.forward(x.clone(), None, ((), ()), None);
+    assert!(bools(routing[0].kept_bs.clone()).iter().any(|&b| b), "the stage must keep a position");
     let g_fwd = (y_fwd.clone() * w.clone()).sum().backward();
     assert!(
         grad_max_abs(&net, &g_fwd, "stages.0.dechunk_gate.weight").unwrap() > dtype_tol(1e-6),
