@@ -61,6 +61,8 @@ _Avoid_: sibling, consumer (for a crate that gives families)
 **Softmax attention**:
 A family whose block mixes the positions of a sequence by a softmax over
 query-key scores. Linear attention and sparse attention are other families.
+At each position, it reads a set of positions all at once, with no order among
+them. So it has no direction (it is omni-directional), whatever its mask.
 _Avoid_: attention (alone), MHA, transformer block
 
 **Causal block**:
@@ -114,8 +116,9 @@ A layer stack with an input map in front and an output map behind. A vocab
 network maps token ids. A latent network maps vectors.
 
 **Cache**:
-Everything that a block keeps for one row from one call to the next.
-_Avoid_: KV cache, memory
+Everything that a block keeps for one row from one call to the next. The KV
+cache of a softmax attention block is one part of its cache.
+_Avoid_: memory
 
 **Cache traversal**:
 The pairwise visit of the tensors of two caches of the same structure, for one
