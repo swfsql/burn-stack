@@ -58,6 +58,11 @@ _Avoid_: variant, version, generation, mixer
 A crate that gives one or more families to burn-stack. burn-mamba is one.
 _Avoid_: sibling, consumer (for a crate that gives families)
 
+**Softmax attention**:
+A family whose block mixes the positions of a sequence by a softmax over
+query-key scores. Linear attention and sparse attention are other families.
+_Avoid_: attention (alone), MHA, transformer block
+
 **Causal block**:
 A block whose output at a position reads only that position and the positions
 before it. It has a step.
