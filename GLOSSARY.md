@@ -120,6 +120,12 @@ Everything that a block keeps for one row from one call to the next. The KV
 cache of a softmax attention block is one part of its cache.
 _Avoid_: memory
 
+**Fresh cache**:
+The cache of a block at the start of a sequence. It holds nothing that a call
+accumulated. It can hold fixed values, for example the rotary table of a softmax
+attention block.
+_Avoid_: zero cache
+
 **Cache traversal**:
 The pairwise visit of the tensors of two caches of the same structure, for one
 block or for a layer stack. It is the only list of the tensors of its cache
@@ -246,7 +252,7 @@ _Avoid_: restart
 
 **Origin**:
 The cache that each segment of a packed call starts from. A container gives the
-zero cache when the caller gives none.
+fresh cache when the caller gives none.
 _Avoid_: initial cache
 
 **Reset alignment**:
