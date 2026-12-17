@@ -32,8 +32,12 @@ the ticket gives each break and each test that it failed.
 
 ## Coverage gate
 
-`scripts/check.sh` runs `scripts/coverage.py` with `--features
-examples-common`. The script gives the line, branch and condition coverage of
+Run coverage only when the user asks for it. The step is slow and takes much
+disk space.
+
+`scripts/check.sh --coverage` runs `scripts/coverage.py` with `--features
+examples-common`. `scripts/check.sh` skips it by default. `--coverage-base`
+also turns it on. The script gives the line, branch and condition coverage of
 `src/` by the lib tests, the code of `examples` included. It does not count a
 test file. Its header defines each item, the features and the compare.
 

@@ -15,7 +15,7 @@ cargo check --features examples-common   # + the example scaffolding
 cargo test --lib --features examples-common -- --test-threads=1
                                          # run the tests, examples included (flex = CPU default)
 cargo doc --no-deps                      # build the docs
-./scripts/check.sh                       # all checks + host paths + prose + coverage
+./scripts/check.sh                       # all checks + host paths + prose
 ```
 
 Feature flags (`Cargo.toml` holds the full list):
