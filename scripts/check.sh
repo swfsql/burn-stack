@@ -2,24 +2,26 @@
 # The check of this repo. CI runs it and skips the two steps that read this
 # box: the host paths and the prose.
 #
-# `--coverage-base BASE`: the coverage step compares the working tree with
-# BASE, a git revision or a report of `scripts/coverage.py --save`. A path is
-# relative to the repo. With no BASE, the step gives the coverage alone.
-# `--no-coverage`: skip the coverage step (for fast pre-review runs).
+# The coverage step is slow and takes much disk space, so it runs only on request.
+# `--coverage`: run the coverage step. It gives the coverage alone.
+# `--coverage-base BASE`: run the coverage step, and compare the working tree
+# with BASE, a git revision or a report of `scripts/coverage.py --save`. A path
+# is relative to the repo.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 coverage_base=""
-run_coverage=1
+run_coverage=0
 while [ $# -gt 0 ]; do
     case "$1" in
+        --coverage)
+            run_coverage=1
+            shift
+            ;;
         --coverage-base)
             coverage_base="${2:?--coverage-base takes a git revision or a report}"
+            run_coverage=1
             shift 2
-            ;;
-        --no-coverage)
-            run_coverage=0
-            shift
             ;;
         *)
             echo "error: unknown argument \`$1\`." >&2
@@ -99,7 +101,8 @@ test_features=examples-common
 
 # Report the coverage of `src/` by the lib tests, or compare it with
 # `--coverage-base`. The run has the features of the lib tests, so the report
-# counts the code of `examples`. A box without the coverage tools skips it.
+# counts the code of `examples`. It runs only with `--coverage` or
+# `--coverage-base`. A box without the coverage tools skips it.
 check_coverage() {
     if ! python3 scripts/coverage.py --check-tools; then
         echo "note: this box has no coverage tools, so the coverage did not run." >&2
