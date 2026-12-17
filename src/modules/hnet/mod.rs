@@ -66,7 +66,7 @@
 //! has its own [`BlockConfig`] (so its own width) and its own
 //! [`NetworkShape`] (virtual layers, MLP, residuals, …). See [`HNetShape`].
 //!
-//! `forward`, `forward_main` and `zero_caches` need only [`Block`], so a
+//! `forward`, `forward_main` and `fresh_caches` need only [`Block`], so a
 //! bidirectional block ([`BidiBlock`]) can run in a 1-D H-Net (ADR-0015).
 //! `step` needs [`CausalBlock`].
 //!
@@ -507,7 +507,7 @@ where
             Some(h) => (Some(h.encoder), h.router, h.smooth_bd, Some(h.decoder)),
             None => (
                 None,
-                stage.router.zero_cache(batch, d, &device),
+                stage.router.fresh_cache(batch, d, &device),
                 stage.initial_smooth(batch, &device),
                 None,
             ),
@@ -563,12 +563,12 @@ where
             stage
                 .decoder
                 .as_ref()
-                .map_or_else(Vec::new, |dec| dec.zero_caches(batch, &device))
+                .map_or_else(Vec::new, |dec| dec.fresh_caches(batch, &device))
         });
 
         let (y_main, pad_main, smooth_bd, mut rest) = if down.plan.len == 0 {
             // No position is kept, so the inner H-Net does not run.
-            let rest = down.rest.unwrap_or_else(|| self.zero_caches_from(s + 1, batch, &device));
+            let rest = down.rest.unwrap_or_else(|| self.fresh_caches_from(s + 1, batch, &device));
             routing.extend((s + 1..self.stages.len()).map(|_| Routing::absent(batch, &device)));
             let empty = Tensor::zeros([batch, 0, self.main.width()], (&device, dtype));
             (empty, None, down.carry_bd, rest)
@@ -632,30 +632,30 @@ where
         (y, caches, routing)
     }
 
-    /// The zero caches of the whole H-Net, for `batch` rows on `device`. The
+    /// The fresh caches of the whole H-Net, for `batch` rows on `device`. The
     /// same caches serve `forward`, `forward_main` and `step`.
-    pub fn zero_caches(&self, batch: usize, device: &Device) -> HNetCaches<E, M> {
-        self.zero_caches_from(0, batch, device)
+    pub fn fresh_caches(&self, batch: usize, device: &Device) -> HNetCaches<E, M> {
+        self.fresh_caches_from(0, batch, device)
     }
 
-    /// The zero caches of the stages from `s` inward, and of the main stack.
-    fn zero_caches_from(&self, s: usize, batch: usize, device: &Device) -> HNetCaches<E, M> {
+    /// The fresh caches of the stages from `s` inward, and of the main stack.
+    fn fresh_caches_from(&self, s: usize, batch: usize, device: &Device) -> HNetCaches<E, M> {
         let stages = self.stages[s..]
             .iter()
             .map(|stage| {
                 let d = stage.width();
                 HNetStageCache {
-                    encoder: stage.encoder.zero_caches(batch, device),
-                    router: stage.router.zero_cache(batch, d, device),
+                    encoder: stage.encoder.fresh_caches(batch, device),
+                    router: stage.router.fresh_cache(batch, d, device),
                     smooth_bd: stage.initial_smooth(batch, device),
                     decoder: stage
                         .decoder
                         .as_ref()
-                        .map_or_else(Vec::new, |dec| dec.zero_caches(batch, device)),
+                        .map_or_else(Vec::new, |dec| dec.fresh_caches(batch, device)),
                 }
             })
             .collect();
-        HNetCaches { stages, main: self.main.layers.zero_caches(batch, device) }
+        HNetCaches { stages, main: self.main.layers.fresh_caches(batch, device) }
     }
 
     /// [`Self::forward`] from stage `s` inward. `caches` holds the stages
@@ -693,7 +693,7 @@ where
         // Chunk, run the inner H-Net, and smooth. `z_all` is `[carry, z̄…]`.
         let (z_all_bkd, rest) = if down.plan.len == 0 {
             // No position is kept, so the inner H-Net does not run.
-            let rest = down.rest.unwrap_or_else(|| self.zero_caches_from(s + 1, batch, &device));
+            let rest = down.rest.unwrap_or_else(|| self.fresh_caches_from(s + 1, batch, &device));
             routing.extend((s + 1..self.stages.len()).map(|_| Routing::absent(batch, &device)));
             (down.carry_bd.unsqueeze_dim(1), rest)
         } else {
@@ -772,7 +772,7 @@ where
             "HNet::step requires a decoder on every stage. Call HNet::forward_main on a decoder-less H-Net.",
         );
         let [batch, _d] = x.dims();
-        let caches = caches.unwrap_or_else(|| self.zero_caches(batch, &x.device()));
+        let caches = caches.unwrap_or_else(|| self.fresh_caches(batch, &x.device()));
         assert_eq!(caches.stages.len(), self.stages.len(), "one cache per stage");
         let mut routing = Vec::with_capacity(self.stages.len());
         let (y, caches) = self.step_from(0, x, caches, mode, force_stage0, &mut routing);

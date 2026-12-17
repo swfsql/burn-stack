@@ -45,8 +45,8 @@ impl Block for ForwardOnlyBlock {
         self.inner.block_forward(x_bsd, cache, options, pad)
     }
 
-    fn zero_cache(&self, batch: usize, device: &Device) -> RefCache {
-        self.inner.zero_cache(batch, device)
+    fn fresh_cache(&self, batch: usize, device: &Device) -> RefCache {
+        self.inner.fresh_cache(batch, device)
     }
 
     fn untied_params(&self) -> Vec<UntiedParam> {
@@ -310,7 +310,7 @@ fn a_block_without_a_step_keeps_the_contracts_on_block() {
 }
 
 /// An H-Net runs blocks with only the forward in both `Start` and `End` modes.
-/// Outputs, caches from `zero_caches` and `forward`, and routing masks match
+/// Outputs, caches from `fresh_caches` and `forward`, and routing masks match
 /// the `RefBlock` H-Net. `HNetVocabNetwork::forward` and `forward_opened`
 /// match as well.
 #[test]
@@ -332,10 +332,10 @@ fn an_hnet_runs_a_block_without_a_step() {
         let reference = hnet_shape.init(&blocks, &main, &device);
         let forward_only = forward_only_hnet(reference.clone());
 
-        let zero_want = reference.zero_caches(2, &device);
-        let zero_got = forward_only.zero_caches(2, &device);
+        let zero_want = reference.fresh_caches(2, &device);
+        let zero_got = forward_only.fresh_caches(2, &device);
         let diff = cache_diff(as_ref_hnet_caches(zero_got.clone()), zero_want.clone());
-        assert!(diff <= tol, "{mode:?}: zero caches differ by {diff}. The tolerance is {tol}.");
+        assert!(diff <= tol, "{mode:?}: fresh caches differ by {diff}. The tolerance is {tol}.");
 
         let want = reference.forward(x.clone(), Some(zero_want), ((), ()), Some(pad_bs.clone()));
         let got = forward_only.forward(x.clone(), Some(zero_got), ((), ()), Some(pad_bs.clone()));
@@ -380,8 +380,8 @@ fn activate_bidi_stages(stages: &mut [HNetStage<BidiBlock<RefBlock>>]) {
 }
 
 /// A bidirectional 1-D H-Net (`BidiBlock<RefBlock>`) runs `forward` and
-/// `zero_caches` in `Start` and `End` modes, with `Cosine` and `Predictor`
-/// routers. Explicit `zero_caches` matches `None`. Right-padded rows match
+/// `fresh_caches` in `Start` and `End` modes, with `Cosine` and `Predictor`
+/// routers. Explicit `fresh_caches` matches `None`. Right-padded rows match
 /// each row run alone on outputs, caches and routing masks. Future tokens
 /// affect earlier outputs, and every parameter gets a gradient.
 #[test]
@@ -426,14 +426,14 @@ fn an_hnet_runs_bidirectional_blocks_in_start_and_end_modes() {
         let mut net = hnet_shape.init(&stage_blocks, &main_block, &device);
         activate_bidi_stages(&mut net.stages);
 
-        // Explicit `zero_caches` matches `None` on outputs, caches and routing.
-        let zero = net.zero_caches(3, &device);
+        // Explicit `fresh_caches` matches `None` on outputs, caches and routing.
+        let zero = net.fresh_caches(3, &device);
         let (y_none, c_none, r_none) = net.forward(x.clone(), None, ((), ()), Some(pad_bs.clone()));
         let (y_zero, c_zero, r_zero) = net.forward(x.clone(), Some(zero.clone()), ((), ()), Some(pad_bs.clone()));
-        assert_same_outputs(y_none.clone(), y_zero, &format!("{name}: zero_caches outputs"));
+        assert_same_outputs(y_none.clone(), y_zero, &format!("{name}: fresh_caches outputs"));
         let diff = cache_diff(c_zero, c_none.clone());
-        assert!(diff <= dtype_tol(ROUNDING_TOL), "{name}: zero_caches final caches differ by {diff}");
-        assert_same_routing(&r_none, &r_zero, &format!("{name}: zero_caches routing"));
+        assert!(diff <= dtype_tol(ROUNDING_TOL), "{name}: fresh_caches final caches differ by {diff}");
+        assert_same_routing(&r_none, &r_zero, &format!("{name}: fresh_caches routing"));
 
         // Padded rows match each row run alone on outputs, caches and routing.
         let kept0 = bools(r_none[0].kept_bs.clone());
@@ -488,7 +488,7 @@ fn an_hnet_runs_bidirectional_blocks_in_start_and_end_modes() {
     }
 
     // Zero-init `Predictor` in `End` mode keeps no position, so the inner
-    // bidirectional H-Net skips cleanly and keeps its zero caches.
+    // bidirectional H-Net skips cleanly and keeps its fresh caches.
     let zero_stage = HNetStageShape::with_stacks(NetworkShape::new(1), NetworkShape::new(1))
         .with_routing_mode(RoutingMode::End)
         .with_router_kind(RouterKind::Predictor);
@@ -498,7 +498,7 @@ fn an_hnet_runs_bidirectional_blocks_in_start_and_end_modes() {
         BidiBlockConfig::new(RefBlockConfig::new(D_MODEL), OutputMergeConfig::Mean),
     ];
     let zero_net = zero_shape.init(&zero_blocks, &zero_blocks[0], &device);
-    let zero_caches = zero_net.zero_caches(2, &device);
+    let fresh_caches = zero_net.fresh_caches(2, &device);
     let (y_skip, c_skip, r_skip) = zero_net.forward(randn3(2, 5, &device), None, ((), ()), None);
     assert_eq!(y_skip.dims(), [2, 5, D_MODEL]);
     assert!(bools(r_skip[0].kept_bs.clone()).iter().all(|&b| !b), "zero-init Predictor keeps no position");
@@ -506,7 +506,7 @@ fn an_hnet_runs_bidirectional_blocks_in_start_and_end_modes() {
         bools(r_skip[1].pad_bs.clone().expect("inner stage reports absent")).iter().all(|&b| b),
         "skipped inner stage reports all positions absent",
     );
-    let main_diff = cache_diff(c_skip.main, zero_caches.main);
+    let main_diff = cache_diff(c_skip.main, fresh_caches.main);
     assert!(main_diff <= dtype_tol(ROUNDING_TOL), "skipped main cache changed by {main_diff}");
 }
 
@@ -561,10 +561,10 @@ fn an_hnet_runs_forward_main_with_a_block_without_a_step() {
         let reference = hnet_shape.init(&blocks, &main, &device);
         let forward_only = forward_only_hnet(reference.clone());
 
-        let zero_want = reference.zero_caches(2, &device);
-        let zero_got = forward_only.zero_caches(2, &device);
+        let zero_want = reference.fresh_caches(2, &device);
+        let zero_got = forward_only.fresh_caches(2, &device);
         let diff = cache_diff(as_ref_hnet_caches(zero_got.clone()), zero_want.clone());
-        assert!(diff <= tol, "{grad:?}: zero caches differ by {diff}. The tolerance is {tol}.");
+        assert!(diff <= tol, "{grad:?}: fresh caches differ by {diff}. The tolerance is {tol}.");
 
         let want = reference.forward_main(x.clone(), Some(zero_want), ((), ()), Some(pad_bs.clone()));
         let got = forward_only.forward_main(x.clone(), Some(zero_got), ((), ()), Some(pad_bs.clone()));
@@ -639,7 +639,7 @@ fn a_decoderless_hnet_runs_bidirectional_blocks_through_forward_main() {
         let mut net = hnet_shape.init(&stage_blocks, &main_block, &device);
         activate_bidi_stages(&mut net.stages);
 
-        let zero = net.zero_caches(3, &device);
+        let zero = net.fresh_caches(3, &device);
         let (y_pad, pad_main, c_pad, r_pad) = net.forward_main(x.clone(), None, ((), ()), Some(pad_bs.clone()));
         let [_, k_main, d_main] = y_pad.dims();
         assert_eq!(d_main, D_MODEL + 4);

@@ -382,7 +382,7 @@ where
     /// [`Self::forward`] over packed rows: token pairs `[batch, sequence, 2]` →
     /// logits `[batch, sequence, padded_vocab + 1]`. At each reset in row `b`,
     /// each virtual layer starts again from row `b` of its origin in
-    /// `origins`. `None` gives each virtual layer its zero cache.
+    /// `origins`. `None` gives each virtual layer its fresh cache.
     /// [`Layers::forward_packed`] gives the rules of an origin. The token of an
     /// opening slot is not read: the stack puts its class latent there.
     pub fn forward_packed(

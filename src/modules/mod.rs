@@ -109,7 +109,7 @@ pub use network::{
 /// `#[derive(Module)]` block satisfies both.
 ///
 /// A block always gets a cache. A container starts each slot from
-/// [`Self::zero_cache`], and the caches of a layer stack are a
+/// [`Self::fresh_cache`], and the caches of a layer stack are a
 /// `Vec<Self::Cache>`, one cache for each virtual layer. Outside of this
 /// trait, the API of a family can take an `Option` of its cache.
 pub trait Block: Module + burn::module::ModuleDisplay {
@@ -137,12 +137,12 @@ pub trait Block: Module + burn::module::ModuleDisplay {
         pad: Option<Tensor<2, Bool>>,
     ) -> (Tensor<3>, Self::Cache);
 
-    /// The zero cache of one layer, for `batch` rows on `device`. The same
+    /// The fresh cache of one layer, for `batch` rows on `device`. The same
     /// cache serves `block_forward`, and `block_step` of a [`CausalBlock`]. A
     /// container starts each slot from it, because a block always gets a
     /// cache. A container calls it once for each slot, so each slot has its
     /// own buffers (a captured step writes each slot in place).
-    fn zero_cache(&self, batch: usize, device: &Device) -> Self::Cache;
+    fn fresh_cache(&self, batch: usize, device: &Device) -> Self::Cache;
 
     /// The parameters of this block that its layer holds **once per
     /// application** of its real layer (not once), each with the axis of its
@@ -151,7 +151,7 @@ pub trait Block: Module + burn::module::ModuleDisplay {
     /// [tiles](crate::utils::untied::tile) them when it is built for several
     /// applications. The containers run the block only through
     /// [`Layer::application`]. It narrows each one to the copy of the running
-    /// application, and the containers also size the zero cache from that
+    /// application, and the containers also size the fresh cache from that
     /// view. See [`crate::utils::untied`].
     fn untied_params(&self) -> Vec<crate::utils::UntiedParam>;
 }
@@ -182,7 +182,7 @@ pub trait CausalBlock: Block {
     /// returned cache is that of the last segment of each row.
     ///
     /// The origin gets a gradient from each segment that starts from it. A
-    /// container gives the zero cache as the origin when its caller gives
+    /// container gives the fresh cache as the origin when its caller gives
     /// none.
     ///
     /// A block accepts a reset only at the multiples of its

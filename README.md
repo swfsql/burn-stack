@@ -32,7 +32,7 @@ Implement three block traits and one cache trait. `CacheTensors` is the cache
 traversal: the one list of the tensors of a cache. The backend hop of a cache
 follows from it. The caches of a layer stack are a `Vec<MyCache>`, one cache
 for each virtual layer. A block always gets a cache: a container starts each
-cache from `zero_cache`.
+cache from `fresh_cache`.
 
 The forward of each container needs only `Block`. `CausalBlock` adds the
 step of a causal block: its output at a position reads only that position and
@@ -47,7 +47,7 @@ impl Block for MyBlock {
     fn block_forward(&self, x: Tensor<3>, cache: MyCache, options: (),
         pad: Option<Tensor<2, Bool>>)  // `true` at right padding
         -> (Tensor<3>, MyCache) { … }  // parallel: training + prefill
-    fn zero_cache(&self, batch: usize, device: &Device) -> MyCache { … }
+    fn fresh_cache(&self, batch: usize, device: &Device) -> MyCache { … }
     fn untied_params(&self) -> Vec<UntiedParam> { … } // empty ⇒ all tied
 }
 

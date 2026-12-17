@@ -22,14 +22,14 @@ fn assert_rounding(diff: f32, what: &str) {
 /// straight pass runs the straight block on `x`. The reversed pass runs
 /// `reversed` on the flip of `x`, and its output flips back.
 ///
-/// Each pass starts from its own cache. The check runs from the zero cache
+/// Each pass starts from its own cache. The check runs from the fresh cache
 /// and from two warm caches. The returned caches are those of the two inner
 /// calls.
 fn assert_merges_both_passes(block: &BidiBlock<RefBlock>, reversed: &RefBlock, device: &Device) {
     let x = randn3(2, 5, device);
-    let warm = |inner: &RefBlock| inner.block_forward(randn3(2, 3, device), inner.zero_cache(2, device), (), None).1;
+    let warm = |inner: &RefBlock| inner.block_forward(randn3(2, 3, device), inner.fresh_cache(2, device), (), None).1;
     let warm = BidiCache { straight: warm(&block.straight), reversed: warm(reversed) };
-    for (label, cache) in [("from the zero cache", block.zero_cache(2, device)), ("from two warm caches", warm)] {
+    for (label, cache) in [("from the fresh cache", block.fresh_cache(2, device)), ("from two warm caches", warm)] {
         let (y_straight, straight) = block.straight.block_forward(x.clone(), cache.straight.clone(), (), None);
         let (y_reversed, reversed_cache) = reversed.block_forward(x.clone().flip([1]), cache.reversed.clone(), (), None);
         let y_reversed = y_reversed.flip([1]);

@@ -105,7 +105,7 @@ fn layer_mlp_reproduces_two_separate_residuals() {
 
     // Reference: the two residuals written out.
     let layer = &layers.real_layers[0];
-    let zero = layer.block.zero_cache(2, &device);
+    let zero = layer.block.fresh_cache(2, &device);
     let (h1, _) = layer.block.block_forward(layer.norm.forward(x.clone()), zero, (), None);
     let residual = x + h1;
     let norm2 = layer.norm2.as_ref().expect("norm2 present with an mlp");
@@ -145,7 +145,7 @@ fn a_layer_without_a_feed_forward_adds_only_its_block() {
 
     let (got, _) = layers.forward(x.clone(), None, (), None, None);
 
-    let zero = layer.block.zero_cache(2, &device);
+    let zero = layer.block.fresh_cache(2, &device);
     let (h1, _) = layer.block.block_forward(layer.norm.forward(x.clone()), zero, (), None);
     assert!(max_abs_diff(got, x + h1) < dtype_tol(TOL));
 }

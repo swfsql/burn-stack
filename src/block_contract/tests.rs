@@ -69,7 +69,7 @@ enum Breach {
     /// The packed forward ignores its resets.
     Packing,
     /// The packed forward ignores its origin. It starts each segment from the
-    /// zero cache.
+    /// fresh cache.
     Origin,
     /// Each new block adds its own constant to each output. The record does
     /// not hold the constant.
@@ -171,7 +171,7 @@ impl Block for BrokenBlock {
         assert!(!self.breaks(Breach::Panics), "the forward of this block panics");
         let offset = self.offset_for(x_bsd.is_autodiff());
         let cache = match self.breaks(Breach::Window) {
-            true => self.inner.zero_cache(x_bsd.dims()[0], &x_bsd.device()),
+            true => self.inner.fresh_cache(x_bsd.dims()[0], &x_bsd.device()),
             false => cache.inner,
         };
         let pad = pad.filter(|_| !self.breaks(Breach::Padding));
@@ -179,8 +179,8 @@ impl Block for BrokenBlock {
         (y_bsd.add_scalar(offset), self.wrap(cache))
     }
 
-    fn zero_cache(&self, batch: usize, device: &Device) -> BrokenCache {
-        self.wrap(self.inner.zero_cache(batch, device))
+    fn fresh_cache(&self, batch: usize, device: &Device) -> BrokenCache {
+        self.wrap(self.inner.fresh_cache(batch, device))
     }
 
     fn untied_params(&self) -> Vec<crate::utils::UntiedParam> {
@@ -207,7 +207,7 @@ impl CausalBlock for BrokenBlock {
         assert!(self.takes_packed_rows, "this block takes no packed rows");
         let cache = cache.inner;
         let origin = match self.breaks(Breach::Origin) {
-            true => self.inner.zero_cache(x_bsd.dims()[0], &x_bsd.device()),
+            true => self.inner.fresh_cache(x_bsd.dims()[0], &x_bsd.device()),
             false => origin.inner,
         };
         let (y_bsd, cache) = match self.breaks(Breach::Packing) {

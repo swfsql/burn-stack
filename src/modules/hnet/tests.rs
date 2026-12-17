@@ -246,7 +246,7 @@ fn forward_splits_into_windows_through_the_cache() {
 /// In a right-padded batch, each row gives what it gives alone: the outputs
 /// at its real tokens, and its caches. The batch runs from a warm cache and
 /// from no cache. A row with no real token keeps its incoming cache. From no
-/// cache, it gives its row of the zero caches.
+/// cache, it gives its row of the fresh caches.
 #[test]
 fn padded_rows_match_each_row_alone() {
     let device = test_device();
@@ -264,7 +264,7 @@ fn padded_rows_match_each_row_alone() {
         let idx = Tensor::<1, Int>::from_data([b as i64], &device);
         cache::gather_rows(c, &idx)
     };
-    let zero = net.zero_caches(3, &device);
+    let zero = net.fresh_caches(3, &device);
     for (label, incoming) in [("from a warm cache", Some(warm)), ("from no cache", None)] {
         let (y, caches, _) = net.forward(x.clone(), incoming.clone(), ((), ()), Some(pad.clone()));
         for (b, &len) in lens.iter().enumerate() {
@@ -272,7 +272,7 @@ fn padded_rows_match_each_row_alone() {
             if len == 0 {
                 let (want, want_b) = match incoming_b {
                     Some(incoming_b) => ("its incoming cache", incoming_b),
-                    None => ("its row of the zero caches", row(zero.clone(), b)),
+                    None => ("its row of the fresh caches", row(zero.clone(), b)),
                 };
                 let diff = cache_diff(row(caches.clone(), b), want_b);
                 assert!(diff < dtype_tol(TOL), "{label}, row {b}: the final cache differs from {want} by {diff}");
@@ -381,7 +381,7 @@ fn right_pad(lens: &[usize], seq: usize, device: &Device) -> Tensor<2, Bool> {
 }
 
 /// Check that each row in a right-padded batch matches that row run alone
-/// (outputs and caches). An empty row keeps `incoming` or the zero cache.
+/// (outputs and caches). An empty row keeps `incoming` or the fresh cache.
 fn assert_padded_rows_isolated(
     net: &Net,
     x: &Tensor<3>,
@@ -396,7 +396,7 @@ fn assert_padded_rows_isolated(
         let idx = Tensor::<1, Int>::from_data([b as i64], &device);
         cache::gather_rows(c, &idx)
     };
-    let zero = net.zero_caches(batch, &device);
+    let zero = net.fresh_caches(batch, &device);
     let (y, caches, _) = net.forward(x.clone(), incoming.clone(), ((), ()), Some(pad));
     for (b, &len) in lens.iter().enumerate() {
         let incoming_b = incoming.clone().map(|c| row(c, b));
@@ -712,7 +712,7 @@ fn end_mode_padded_rows_match_each_row_alone() {
         let idx = Tensor::<1, Int>::from_data([b as i64], &device);
         cache::gather_rows(c, &idx)
     };
-    let zero = net.zero_caches(3, &device);
+    let zero = net.fresh_caches(3, &device);
     for (label, incoming) in [("from a warm cache", Some(warm)), ("from no cache", None)] {
         let (y, caches, routing) = net.forward(x.clone(), incoming.clone(), ((), ()), Some(pad.clone()));
         if incoming.is_none() {
@@ -891,7 +891,7 @@ fn force_last_closes_the_last_real_position_of_each_non_empty_row() {
         let idx = Tensor::<1, Int>::from_data([b as i64], &device);
         cache::gather_rows(c, &idx)
     };
-    let zero = active.zero_caches(3, &device);
+    let zero = active.fresh_caches(3, &device);
     for (b, &len) in iso_lens.iter().enumerate() {
         if len == 0 {
             assert!(cache_diff(row(c_iso.clone(), b), row(zero.clone(), b)) < dtype_tol(TOL));
@@ -1214,7 +1214,7 @@ fn predictor_reads_only_current_position() {
     let seq_a = Tensor::<3>::from_data([[x0, x1]], &device);
     let seq_b = Tensor::<3>::from_data([[alt_x0, x1]], &device);
 
-    let cache = router.zero_cache(1, 4, &device);
+    let cache = router.fresh_cache(1, 4, &device);
     let pa: Vec<f32> = router
         .probs(seq_a, &cache, RoutingMode::End)
         .into_data()
@@ -1670,14 +1670,14 @@ fn decoderless_stage_omits_decoder_weights_caches_and_muon_entries() {
             assert!(stage.residual_proj.is_none());
         }
 
-        let caches = net.zero_caches(2, &device);
+        let caches = net.fresh_caches(2, &device);
         for stage_cache in &caches.stages {
             assert!(stage_cache.decoder.is_empty());
         }
         // Stage 0 (Cosine): 2 enc + 2 router + 1 smooth + 0 dec = 5.
         // Stage 1 (Predictor): 2 enc + 0 router + 1 smooth + 0 dec = 3.
         // Main: 2. Total = 10.
-        assert_cache_detach(caches, 10, &device, "decoder-less zero_caches");
+        assert_cache_detach(caches, 10, &device, "decoder-less fresh_caches");
     }
 
     #[cfg(feature = "optim")]
@@ -1753,7 +1753,7 @@ fn assert_forward_main_padded_rows_isolated(
     let [_, k_main, d_main] = y_pad.dims();
     assert_eq!(d_main, net.main.width(), "{label}: main output width");
     let counts = real_counts(pad_main.as_ref(), batch, k_main);
-    let zero_caches = net.zero_caches(batch, &device);
+    let fresh_caches = net.fresh_caches(batch, &device);
 
     let row_cache = |c: HNetCaches<RefBlock, RefBlock>, b: usize| {
         let idx = Tensor::<1, Int>::from_data([b as i64], &device);
@@ -1764,7 +1764,7 @@ fn assert_forward_main_padded_rows_isolated(
         let warm_b = warm.as_ref().map(|w| row_cache(w.clone(), b));
         if len == 0 {
             assert_eq!(counts[b], 0, "{label}: empty row {b} must have 0 main chunks");
-            let base = warm_b.unwrap_or_else(|| row_cache(zero_caches.clone(), b));
+            let base = warm_b.unwrap_or_else(|| row_cache(fresh_caches.clone(), b));
             assert!(cache_diff(row_cache(c_pad.clone(), b), base) < dtype_tol(TOL), "{label}: empty row {b} cache");
             continue;
         }
@@ -1789,7 +1789,7 @@ fn assert_forward_main_padded_rows_isolated(
 }
 
 /// `HNet::forward_main` runs on 0-stage, 1-stage and 2-stage decoder-less
-/// H-Nets, returns full `main.width()`, matches explicit `zero_caches`,
+/// H-Nets, returns full `main.width()`, matches explicit `fresh_caches`,
 /// splits cleanly into windows through the cache, and isolates padded rows.
 #[test]
 fn forward_main_runs_single_and_multi_stage_decoderless_hnet() {
@@ -1845,12 +1845,12 @@ fn forward_main_runs_single_and_multi_stage_decoderless_hnet() {
         assert_eq!(y_all.dims()[1], expected_k, "{name}: inner sequence length");
         assert!(expected_k > 0, "{name}: test needs active chunks");
 
-        // Explicit `zero_caches` matches `None`.
-        let zero = net.zero_caches(1, &device);
+        // Explicit `fresh_caches` matches `None`.
+        let zero = net.fresh_caches(1, &device);
         let (y_z, pad_z, c_z, _) = net.forward_main(x1.clone(), Some(zero), ((), ()), None);
         assert!(pad_z.is_none());
-        assert!(max_rel_diff(y_all.clone(), y_z) < dtype_tol(TOL), "{name}: zero_caches outputs");
-        assert!(cache_diff(c_all.clone(), c_z) < dtype_tol(TOL), "{name}: zero_caches final caches");
+        assert!(max_rel_diff(y_all.clone(), y_z) < dtype_tol(TOL), "{name}: fresh_caches outputs");
+        assert!(cache_diff(c_all.clone(), c_z) < dtype_tol(TOL), "{name}: fresh_caches final caches");
 
         let (y_a, _, c_a, _) = net.forward_main(x1.clone().narrow(1, 0, 16), None, ((), ()), None);
         let (y_b, _, c_b, _) = net.forward_main(x1.narrow(1, 16, 16), Some(c_a), ((), ()), None);
@@ -1882,7 +1882,7 @@ fn forward_main_runs_on_full_hnet_and_skips_decoders() {
 
     let x = randn([3, 24, 6], &device);
     let pad = right_pad(&[24, 12, 0], 24, &device);
-    let zero = full.zero_caches(3, &device);
+    let zero = full.fresh_caches(3, &device);
 
     let (y_main, pad_main, c_main, r_main) = full.forward_main(x.clone(), None, ((), ()), Some(pad.clone()));
     let (y_main_z, _, c_main_z, _) = full.forward_main(x.clone(), Some(zero.clone()), ((), ()), Some(pad.clone()));
@@ -1891,8 +1891,8 @@ fn forward_main_runs_on_full_hnet_and_skips_decoders() {
     assert_eq!(y_main.dims()[2], 12, "full H-Net forward_main returns main.width()");
     assert!(y_main.dims()[1] > 0, "expected active chunks");
     assert!(pad_main.is_some(), "empty row 2 produces inner padding");
-    assert!(max_rel_diff(y_main.clone(), y_main_z) < dtype_tol(TOL), "zero_caches matches None");
-    assert!(cache_diff(c_main.clone(), c_main_z) < dtype_tol(TOL), "zero_caches cache matches None");
+    assert!(max_rel_diff(y_main.clone(), y_main_z) < dtype_tol(TOL), "fresh_caches matches None");
+    assert!(cache_diff(c_main.clone(), c_main_z) < dtype_tol(TOL), "fresh_caches cache matches None");
 
     // Encoder, router and main caches match `HNet::forward`, while decoder caches stay at zero.
     assert!(cache_diff(c_main.main.clone(), c_full.main) < dtype_tol(TOL), "main caches match forward");
@@ -1979,7 +1979,7 @@ fn forward_main_zero_chunk_skip_returns_zero_length_sequence() {
         (RoutingMode::End, RouterKind::Predictor, DownsampleGrad::None),
     ]);
     let net0 = shape0.init(&[RefBlockConfig::new(6), RefBlockConfig::new(8)], &RefBlockConfig::new(10), &device);
-    let zero0 = net0.zero_caches(2, &device);
+    let zero0 = net0.fresh_caches(2, &device);
     let (y0, pad0, c0, r0) = net0.forward_main(randn([2, 5, 6], &device), None, ((), ()), None);
     assert_eq!(y0.dims(), [2, 0, 10]);
     assert!(pad0.is_none());
@@ -1994,7 +1994,7 @@ fn forward_main_zero_chunk_skip_returns_zero_length_sequence() {
         (RoutingMode::End, RouterKind::Predictor, DownsampleGrad::None),
     ]);
     let net1 = shape1.init(&[RefBlockConfig::new(6), RefBlockConfig::new(8)], &RefBlockConfig::new(10), &device);
-    let zero1 = net1.zero_caches(2, &device);
+    let zero1 = net1.fresh_caches(2, &device);
     let (y1, pad1, c1, r1) = net1.forward_main(randn([2, 6, 6], &device), None, ((), ()), None);
     assert_eq!(y1.dims(), [2, 0, 10]);
     assert!(pad1.is_none());
@@ -2190,7 +2190,7 @@ fn downsample_grad_smooth_downsampled_routes_task_gradients_and_carries_state() 
     // Zero-chunk skip under `SmoothDownsampled` preserves `smooth_bd` and returns `[batch, 0, d_main]`.
     let zero_shape = decoderless_shape(&[(RoutingMode::End, RouterKind::Predictor, DownsampleGrad::SmoothDownsampled)]);
     let zero_net = zero_shape.init(&[RefBlockConfig::new(6)], &RefBlockConfig::new(10), &device);
-    let zero_c = zero_net.zero_caches(2, &device);
+    let zero_c = zero_net.fresh_caches(2, &device);
     let (y_z, pad_z, c_z, _) = zero_net.forward_main(randn([2, 5, 6], &device), None, ((), ()), None);
     assert_eq!(y_z.dims(), [2, 0, 10]);
     assert!(pad_z.is_none());

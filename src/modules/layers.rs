@@ -202,12 +202,12 @@ where
             .unwrap_or(self.n_real_layers)
     }
 
-    /// The zero caches that [`Self::forward`], [`Self::step`] and
+    /// The fresh caches that [`Self::forward`], [`Self::step`] and
     /// [`Self::prime`] start from when they get `None`: one
-    /// [`Block::zero_cache`] for each virtual layer, for `batch` rows on
+    /// [`Block::fresh_cache`] for each virtual layer, for `batch` rows on
     /// `device`.
-    pub fn zero_caches(&self, batch: usize, device: &Device) -> Vec<M::Cache> {
-        zero_caches_for(&self.real_layers[0], self.n_virtual_count(), batch, device)
+    pub fn fresh_caches(&self, batch: usize, device: &Device) -> Vec<M::Cache> {
+        fresh_caches_for(&self.real_layers[0], self.n_virtual_count(), batch, device)
     }
 
     /// The real layer of the virtual layer `virtual_idx`, under the layer
@@ -400,7 +400,7 @@ where
                 (x, None)
             }
         };
-        let caches = caches.unwrap_or_else(|| self.zero_caches(x.dims()[0], &x.device()));
+        let caches = caches.unwrap_or_else(|| self.fresh_caches(x.dims()[0], &x.device()));
         assert_eq!(caches.len(), n, "one cache per virtual layer");
         let (packed, mut origins) = match packed {
             Some((packed, origins, forward_packed)) => (Some((packed, forward_packed)), Some(origins.into_iter())),
@@ -460,7 +460,7 @@ where
     /// segment of each row.
     ///
     /// `origins` holds one origin for each virtual layer, in the order of
-    /// `caches`. `None` gives each virtual layer its zero cache, as for
+    /// `caches`. `None` gives each virtual layer its fresh cache, as for
     /// `caches`. The call does not return the origins. An origin follows the
     /// rules of a cache:
     ///
@@ -497,7 +497,7 @@ where
                 x
             }
         };
-        let origins = origins.unwrap_or_else(|| self.zero_caches(x.dims()[0], &x.device()));
+        let origins = origins.unwrap_or_else(|| self.fresh_caches(x.dims()[0], &x.device()));
         assert_eq!(origins.len(), self.n_virtual_count(), "one origin per virtual layer");
         self.forward_rows(x, caches, options, None, None, Some((&packed, origins, Layer::forward_packed)))
     }
@@ -536,7 +536,7 @@ where
     ) -> (Tensor<2>, Vec<M::Cache>) {
         let [batch, d_model] = x.dims();
         let n = self.n_virtual_count();
-        let caches = caches.unwrap_or_else(|| self.zero_caches(batch, &x.device()));
+        let caches = caches.unwrap_or_else(|| self.fresh_caches(batch, &x.device()));
         assert_eq!(caches.len(), n, "one cache per virtual layer");
 
         // The bottom input stream for this user step: the stack-level class
@@ -643,7 +643,7 @@ where
     ///
     /// When nothing ran, the call returns the caches unchanged (`None`
     /// included). When a latent runs from `None`, the cascade starts from
-    /// [`Self::zero_caches`]. `None` cursors inject nothing (`Middle`/`End`
+    /// [`Self::fresh_caches`]. `None` cursors inject nothing (`Middle`/`End`
     /// latents then panic, as in `step`).
     pub fn prime(
         &self,
@@ -676,9 +676,9 @@ where
             .into_iter()
             .map(|(_at, i)| class_row(emb, i, batch, width))
             .collect();
-        // A stack with no caches starts from its zero caches, on the device of
+        // A stack with no caches starts from its fresh caches, on the device of
         // the latents.
-        let caches = caches.unwrap_or_else(|| self.zero_caches(batch, &stream[0].device()));
+        let caches = caches.unwrap_or_else(|| self.fresh_caches(batch, &stream[0].device()));
         let (mut out, caches) = self.cascade(stream, caches);
         (out.pop(), Some(caches))
     }
@@ -866,18 +866,18 @@ impl<M: Block> Layers<M> {
     }
 }
 
-/// The zero caches of a stack of `n` slots: one [`Block::zero_cache`] call for
+/// The fresh caches of a stack of `n` slots: one [`Block::fresh_cache`] call for
 /// each slot, so each slot has its own buffers. The block is that of the
 /// first application of `layer`. The tensors of an untied block hold the copy
 /// of every application, and this view holds one copy.
-fn zero_caches_for<M: Block>(
+fn fresh_caches_for<M: Block>(
     layer: &Layer<M>,
     n: usize,
     batch: usize,
     device: &Device,
 ) -> Vec<M::Cache> {
     let layer = layer.application(0);
-    (0..n).map(|_| layer.block.zero_cache(batch, device)).collect()
+    (0..n).map(|_| layer.block.fresh_cache(batch, device)).collect()
 }
 
 /// The [`Applications`] of a stack of `n_real_layers` under this optional

@@ -452,9 +452,9 @@ impl Router {
         }
     }
 
-    /// The empty or zero cache matching this router, for `batch` rows on
+    /// The empty or fresh cache matching this router, for `batch` rows on
     /// `device`.
-    pub fn zero_cache(&self, batch: usize, d_model: usize, device: &Device) -> RouterCache {
+    pub fn fresh_cache(&self, batch: usize, d_model: usize, device: &Device) -> RouterCache {
         RouterCache::zeros(self.kind(), batch, d_model, device)
     }
 

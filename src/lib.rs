@@ -15,7 +15,7 @@
 //! three traits:
 //!
 //! - [`Block`](modules::Block): `block_forward` (parallel, for training and
-//!   prefill), `zero_cache` and `untied_params`, plus the associated
+//!   prefill), `fresh_cache` and `untied_params`, plus the associated
 //!   `Cache` / `Options` types. The forward of each container needs only
 //!   this trait.
 //! - [`CausalBlock`](modules::CausalBlock): `block_step` (recurrent, for

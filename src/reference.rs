@@ -137,7 +137,7 @@ impl Block for RefBlock {
         (Tensor::cat(ys, 1), RefCache { state_bd })
     }
 
-    fn zero_cache(&self, batch: usize, device: &Device) -> RefCache {
+    fn fresh_cache(&self, batch: usize, device: &Device) -> RefCache {
         RefCache { state_bd: self.zero_state(batch, device) }
     }
 
