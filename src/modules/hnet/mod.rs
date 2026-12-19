@@ -78,6 +78,13 @@
 //!   under the padding contract of [`Block`]. That count is a shape, so
 //!   `forward` reads it to the host once per stage. So a captured step cannot
 //!   contain a `forward`.
+//! - Each stage takes an optional [`ChunkCap`] (default on
+//!   [`HNetStageShape::chunk_cap`], or per-call through
+//!   [`HNet::forward_with_caps`] and [`HNet::forward_main_with_caps`]). When a
+//!   row keeps more than its resolved limit `M`, the stage drops every
+//!   position from the `(M + 1)`-th kept position on. That suffix becomes
+//!   right padding in the stage [`Routing`], in its decoder, and in every
+//!   outer stage. This bounds inner sequence shapes during training.
 //! - `step` takes one token of each row. The inner H-Net must step only the
 //!   rows whose token is a kept position. [`StepMode::Masked`] steps it on
 //!   every row and keeps the old inner cache on the other rows. Every call
@@ -157,6 +164,54 @@ pub enum DownsampleGrad {
     SmoothDownsampled,
 }
 
+/// Cap on the kept positions per row that one stage passes to its inner H-Net.
+///
+/// The cap applies to `forward` and `forward_main`, and not to `step`.
+/// [`ChunkCap::limit`] resolves it to a per-row limit `M`. The inner length
+/// rounds up to [`HNet::chunk_multiple`], so it is at most
+/// `M.div_ceil(chunk_multiple) * chunk_multiple`.
+///
+/// When a row has more than `M` kept positions, the stage drops every position
+/// from the `(M + 1)`-th kept position on. It marks that suffix as padding in
+/// its [`Routing`], in its decoder, and in every outer stage. On causal blocks
+/// with `force_last = false`, the unmasked prefix matches a shorter input that
+/// ends before the dropped suffix. Because the encoder already processed the
+/// full input, returned caches do not continue a truncated row into a next
+/// window.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum ChunkCap {
+    /// At most `n` kept positions per row.
+    PerRow(usize),
+    /// At most `tokens / batch` kept positions per row.
+    BatchTokens(usize),
+    /// At most `ceil(sequence * ratio)` kept positions per row (`0.0..=1.0`).
+    Fraction(f64),
+}
+
+impl ChunkCap {
+    /// Validate any invariant of this cap.
+    pub(crate) fn validate(self) {
+        if let Self::Fraction(ratio) = self {
+            assert!(
+                ratio.is_finite() && (0.0..=1.0).contains(&ratio),
+                "ChunkCap::Fraction must be finite and in [0.0, 1.0], got {ratio}",
+            );
+        }
+    }
+
+    /// Resolve this cap to the maximum kept positions per row for a stage
+    /// input of shape `[batch, sequence, d]`.
+    pub fn limit(self, batch: usize, sequence: usize) -> usize {
+        assert!(batch > 0, "batch size must be at least 1");
+        self.validate();
+        match self {
+            Self::PerRow(n) => n,
+            Self::BatchTokens(tokens) => tokens / batch,
+            Self::Fraction(ratio) => (((sequence as f64) * ratio).ceil() as usize).min(sequence),
+        }
+    }
+}
+
 /// One stage of an [`HNet`]: an encoder, a router and an optional decoder
 /// (with dechunking residual), around the inner H-Net.
 #[derive(Module, Debug)]
@@ -187,6 +242,10 @@ pub struct HNetStage<E: Module> {
     /// Downsampler gradient path for decoder-less stages ([`DownsampleGrad`]).
     #[module(skip)]
     pub downsample_grad: DownsampleGrad,
+    /// Optional default cap on the kept positions per row in `forward` and
+    /// `forward_main` ([`ChunkCap`]).
+    #[module(skip)]
+    pub chunk_cap: Option<ChunkCap>,
     /// Optional learnable fresh-row initial smooth vector `z̄₀` (`[d]`), zero
     /// at init. `None` uses a constant zero carry.
     pub init_smooth: Option<Param<Tensor<1>>>,
@@ -402,12 +461,42 @@ struct StageDownward<E: Block, M: Block> {
     xh_bsd: Tensor<3>,
     p_bs: Tensor<2>,
     b_bs: Tensor<2, Bool>,
+    eff_pad_bs: Option<Tensor<2, Bool>>,
+    self_truncated: bool,
+    routing_idx: usize,
     plan: chunk::ChunkPlan,
     enc: Vec<E::Cache>,
     router: RouterCache,
     carry_bd: Tensor<2>,
     dec: Option<Vec<E::Cache>>,
     rest: Option<HNetCaches<E, M>>,
+}
+
+/// Union `base` with `extra` into one right-padding mask.
+fn union_pad(base: Option<Tensor<2, Bool>>, extra: Tensor<2, Bool>) -> Tensor<2, Bool> {
+    match base {
+        Some(pad_bs) => pad_bs.bool_or(extra),
+        None => extra,
+    }
+}
+
+/// Map an inner truncated padding mask `[batch, K]` back to the outer stage
+/// `[batch, sequence]`, and update the stage routing entry in place.
+fn apply_inner_truncation(
+    upto_bs: &Tensor<2, Int>,
+    eff_pad_bs: Option<Tensor<2, Bool>>,
+    b_bs: Tensor<2, Bool>,
+    inner_eff_pad_bk: &Tensor<2, Bool>,
+    routing_entry: &mut Routing,
+) -> (Tensor<2, Bool>, Tensor<2, Bool>) {
+    let [batch, sequence] = upto_bs.dims();
+    let inner_valid_b1 = inner_eff_pad_bk.clone().bool_not().int().sum_dim(1);
+    let inner_tail_bs = upto_bs.clone().greater(inner_valid_b1.expand([batch, sequence]));
+    let eff_pad_bs = union_pad(eff_pad_bs, inner_tail_bs);
+    let b_bs = b_bs.bool_and(eff_pad_bs.clone().bool_not());
+    routing_entry.kept_bs = b_bs.clone();
+    routing_entry.pad_bs = Some(eff_pad_bs.clone());
+    (eff_pad_bs, b_bs)
 }
 
 impl<E: Module, M: Module> HNet<E, M> {
@@ -453,7 +542,22 @@ where
         options: (E::Options, M::Options),
         pad: Option<Tensor<2, Bool>>,
     ) -> (Tensor<3>, HNetCaches<E, M>, Vec<Routing>) {
-        self.forward_with_forced_pos(x, caches, options, pad, None)
+        self.forward_with_forced_pos(x, caches, options, pad, None, None)
+    }
+
+    /// [`Self::forward`] with per-stage [`ChunkCap`] overrides (`caps`, one
+    /// per stage, outermost first). Pass `None` entries to disable caps for
+    /// this call, for example during evaluation.
+    pub fn forward_with_caps(
+        &self,
+        x: Tensor<3>,
+        caches: Option<HNetCaches<E, M>>,
+        options: (E::Options, M::Options),
+        pad: Option<Tensor<2, Bool>>,
+        caps: &[Option<ChunkCap>],
+    ) -> (Tensor<3>, HNetCaches<E, M>, Vec<Routing>) {
+        assert_eq!(caps.len(), self.stages.len(), "one chunk cap per stage");
+        self.forward_with_forced_pos(x, caches, options, pad, None, Some(caps))
     }
 
     /// The downward-only full-sequence pass through the encoders and main
@@ -473,16 +577,44 @@ where
         options: (E::Options, M::Options),
         pad: Option<Tensor<2, Bool>>,
     ) -> (Tensor<3>, Option<Tensor<2, Bool>>, HNetCaches<E, M>, Vec<Routing>) {
+        self.forward_main_impl(x, caches, options, pad, None)
+    }
+
+    /// [`Self::forward_main`] with per-stage [`ChunkCap`] overrides (`caps`,
+    /// one per stage, outermost first). Pass `None` entries to disable caps
+    /// for this call.
+    pub fn forward_main_with_caps(
+        &self,
+        x: Tensor<3>,
+        caches: Option<HNetCaches<E, M>>,
+        options: (E::Options, M::Options),
+        pad: Option<Tensor<2, Bool>>,
+        caps: &[Option<ChunkCap>],
+    ) -> (Tensor<3>, Option<Tensor<2, Bool>>, HNetCaches<E, M>, Vec<Routing>) {
+        assert_eq!(caps.len(), self.stages.len(), "one chunk cap per stage");
+        self.forward_main_impl(x, caches, options, pad, Some(caps))
+    }
+
+    fn forward_main_impl(
+        &self,
+        x: Tensor<3>,
+        caches: Option<HNetCaches<E, M>>,
+        options: (E::Options, M::Options),
+        pad: Option<Tensor<2, Bool>>,
+        caps: Option<&[Option<ChunkCap>]>,
+    ) -> (Tensor<3>, Option<Tensor<2, Bool>>, HNetCaches<E, M>, Vec<Routing>) {
         if let Some(caches) = &caches {
             assert_eq!(caches.stages.len(), self.stages.len(), "one cache per stage");
         }
         let mut routing = Vec::with_capacity(self.stages.len());
-        let (y, pad_main, caches) = self.forward_main_from(0, x, caches, &options, pad, &mut routing);
+        let (y, pad_main, _trunc, caches) =
+            self.forward_main_from(0, x, caches, &options, pad, caps, &mut routing);
         (y, pad_main, caches, routing)
     }
 
     /// Run the encode, route and chunk-plan prelude shared by `forward_from`
     /// and `forward_main_from` on `stage`.
+    #[allow(clippy::too_many_arguments)]
     fn encode_and_route(
         &self,
         stage: &HNetStage<E>,
@@ -491,9 +623,10 @@ where
         enc_options: E::Options,
         pad_bs: Option<&Tensor<2, Bool>>,
         force_pos: Option<usize>,
+        cap: Option<ChunkCap>,
         routing: &mut Vec<Routing>,
     ) -> StageDownward<E, M> {
-        let [batch, _sequence, _d_in] = x_bsd.dims();
+        let [batch, sequence, _d_in] = x_bsd.dims();
         let device = x_bsd.device();
         let d = stage.width();
         let (head, rest) = match caches {
@@ -531,14 +664,41 @@ where
             Some(pad_bs) => b_bs.bool_and(pad_bs.clone().bool_not()),
             None => b_bs,
         };
-        routing.push(Routing { prob_bs: p_bs.clone(), kept_bs: b_bs.clone(), pad_bs: pad_bs.cloned() });
-        let router = router.after_positions(xh_bsd.clone(), pad_bs);
-        let plan = chunk::plan(b_bs.clone(), self.chunk_multiple);
-        StageDownward { xh_bsd, p_bs, b_bs, plan, enc, router, carry_bd, dec, rest }
+        let limit = cap.map(|c| c.limit(batch, sequence));
+        let plan = chunk::plan(b_bs.clone(), self.chunk_multiple, limit);
+        let (eff_pad_bs, b_bs, self_truncated) = match &plan.tail_bs {
+            Some(tail_bs) => {
+                let eff_pad_bs = union_pad(pad_bs.cloned(), tail_bs.clone());
+                let b_bs = b_bs.bool_and(tail_bs.clone().bool_not());
+                (Some(eff_pad_bs), b_bs, true)
+            }
+            None => (pad_bs.cloned(), b_bs, false),
+        };
+        let routing_idx = routing.len();
+        routing.push(Routing {
+            prob_bs: p_bs.clone(),
+            kept_bs: b_bs.clone(),
+            pad_bs: eff_pad_bs.clone(),
+        });
+        StageDownward {
+            xh_bsd,
+            p_bs,
+            b_bs,
+            eff_pad_bs,
+            self_truncated,
+            routing_idx,
+            plan,
+            enc,
+            router,
+            carry_bd,
+            dec,
+            rest,
+        }
     }
 
     /// [`Self::forward_main`] from stage `s` inward. `caches` holds the stages
     /// from `s` inward (its stage `0` is stage `s`).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn forward_main_from(
         &self,
         s: usize,
@@ -546,19 +706,29 @@ where
         caches: Option<HNetCaches<E, M>>,
         options: &(E::Options, M::Options),
         pad_bs: Option<Tensor<2, Bool>>,
+        caps: Option<&[Option<ChunkCap>]>,
         routing: &mut Vec<Routing>,
-    ) -> (Tensor<3>, Option<Tensor<2, Bool>>, HNetCaches<E, M>) {
+    ) -> (Tensor<3>, Option<Tensor<2, Bool>>, Option<Tensor<2, Bool>>, HNetCaches<E, M>) {
         let Some(stage) = self.stages.get(s) else {
             let main = caches.map(|c| c.main);
             let (y_bsd, main) = self.main.forward_full(x_bsd, main, options.1.clone(), pad_bs.clone());
-            return (y_bsd, pad_bs, HNetCaches { stages: Vec::new(), main });
+            return (y_bsd, pad_bs, None, HNetCaches { stages: Vec::new(), main });
         };
         let [batch, _sequence, _d_in] = x_bsd.dims();
         let device = x_bsd.device();
         let dtype = x_bsd.dtype();
         let d = stage.width();
-        let down =
-            self.encode_and_route(stage, x_bsd, caches, options.0.clone(), pad_bs.as_ref(), None, routing);
+        let cap = caps.map_or(stage.chunk_cap, |slice| slice[s]);
+        let down = self.encode_and_route(
+            stage,
+            x_bsd,
+            caches,
+            options.0.clone(),
+            pad_bs.as_ref(),
+            None,
+            cap,
+            routing,
+        );
         let dec = down.dec.unwrap_or_else(|| {
             stage
                 .decoder
@@ -566,14 +736,14 @@ where
                 .map_or_else(Vec::new, |dec| dec.zero_caches(batch, &device))
         });
 
-        let (y_main, pad_main, smooth_bd, mut rest) = if down.plan.len == 0 {
+        let (y_main, pad_main, eff_pad_bs, truncated, smooth_bd, mut rest) = if down.plan.len == 0 {
             // No position is kept, so the inner H-Net does not run.
             let rest = down.rest.unwrap_or_else(|| self.zero_caches_from(s + 1, batch, &device));
             routing.extend((s + 1..self.stages.len()).map(|_| Routing::absent(batch, &device)));
             let empty = Tensor::zeros([batch, 0, self.main.width()], (&device, dtype));
-            (empty, None, down.carry_bd, rest)
+            (empty, None, down.eff_pad_bs, down.self_truncated, down.carry_bd, rest)
         } else {
-            let x_inner_bkd = chunk::gather_positions(down.xh_bsd, down.plan.src_bk.clone());
+            let x_inner_bkd = chunk::gather_positions(down.xh_bsd.clone(), down.plan.src_bk.clone());
             let (x_inner_bkd, smooth_bd) = match stage.downsample_grad {
                 DownsampleGrad::None => (x_inner_bkd, down.carry_bd),
                 DownsampleGrad::ScaleKeptSte => {
@@ -598,20 +768,42 @@ where
                     (zbar_bkd, smooth_bd)
                 }
             };
-            let (y_main, pad_main, rest) =
-                self.forward_main_from(s + 1, x_inner_bkd, down.rest, options, down.plan.pad_bk, routing);
-            (y_main, pad_main, smooth_bd, rest)
+            let (y_main, pad_main, inner_trunc_bk, rest) = self.forward_main_from(
+                s + 1,
+                x_inner_bkd,
+                down.rest,
+                options,
+                down.plan.pad_bk,
+                caps,
+                routing,
+            );
+            let (eff_pad_bs, truncated) = match inner_trunc_bk {
+                Some(inner_eff_pad_bk) => {
+                    let (eff_pad_bs, _b_bs) = apply_inner_truncation(
+                        &down.plan.upto_bs,
+                        down.eff_pad_bs,
+                        down.b_bs,
+                        &inner_eff_pad_bk,
+                        &mut routing[down.routing_idx],
+                    );
+                    (Some(eff_pad_bs), true)
+                }
+                None => (down.eff_pad_bs, down.self_truncated),
+            };
+            (y_main, pad_main, eff_pad_bs, truncated, smooth_bd, rest)
         };
 
+        let router = down.router.after_positions(down.xh_bsd, eff_pad_bs.as_ref());
+        let trunc_out = truncated.then(|| eff_pad_bs.expect("truncated stage has eff_pad_bs"));
         rest.stages.insert(
             0,
-            HNetStageCache { encoder: down.enc, router: down.router, smooth_bd, decoder: dec },
+            HNetStageCache { encoder: down.enc, router, smooth_bd, decoder: dec },
         );
-        (y_main, pad_main, rest)
+        (y_main, pad_main, trunc_out, rest)
     }
 
     /// [`Self::forward`] with an optional position forced to `p = 1.0` at
-    /// stage 0.
+    /// stage 0 and optional per-stage [`ChunkCap`] overrides.
     pub(crate) fn forward_with_forced_pos(
         &self,
         x: Tensor<3>,
@@ -619,6 +811,7 @@ where
         options: (E::Options, M::Options),
         pad: Option<Tensor<2, Bool>>,
         force_stage0_pos: Option<usize>,
+        caps: Option<&[Option<ChunkCap>]>,
     ) -> (Tensor<3>, HNetCaches<E, M>, Vec<Routing>) {
         assert!(
             self.has_decoders(),
@@ -627,8 +820,12 @@ where
         if let Some(caches) = &caches {
             assert_eq!(caches.stages.len(), self.stages.len(), "one cache per stage");
         }
+        if let Some(caps) = caps {
+            assert_eq!(caps.len(), self.stages.len(), "one chunk cap per stage");
+        }
         let mut routing = Vec::with_capacity(self.stages.len());
-        let (y, caches) = self.forward_from(0, x, caches, &options, pad, force_stage0_pos, &mut routing);
+        let (y, _trunc, caches) =
+            self.forward_from(0, x, caches, &options, pad, force_stage0_pos, caps, &mut routing);
         (y, caches, routing)
     }
 
@@ -660,6 +857,7 @@ where
 
     /// [`Self::forward`] from stage `s` inward. `caches` holds the stages
     /// from `s` inward (its stage `0` is stage `s`).
+    #[allow(clippy::too_many_arguments)]
     fn forward_from(
         &self,
         s: usize,
@@ -668,16 +866,18 @@ where
         options: &(E::Options, M::Options),
         pad_bs: Option<Tensor<2, Bool>>,
         force_pos: Option<usize>,
+        caps: Option<&[Option<ChunkCap>]>,
         routing: &mut Vec<Routing>,
-    ) -> (Tensor<3>, HNetCaches<E, M>) {
+    ) -> (Tensor<3>, Option<Tensor<2, Bool>>, HNetCaches<E, M>) {
         let Some(stage) = self.stages.get(s) else {
             let main = caches.map(|c| c.main);
             let (y_bsd, main) = self.main.forward(x_bsd, main, options.1.clone(), pad_bs);
-            return (y_bsd, HNetCaches { stages: Vec::new(), main });
+            return (y_bsd, None, HNetCaches { stages: Vec::new(), main });
         };
         let [batch, _sequence, d_in] = x_bsd.dims();
         let device = x_bsd.device();
         let d = stage.width();
+        let cap = caps.map_or(stage.chunk_cap, |slice| slice[s]);
         let down = self.encode_and_route(
             stage,
             x_bsd,
@@ -685,37 +885,64 @@ where
             options.0.clone(),
             pad_bs.as_ref(),
             force_pos,
+            cap,
             routing,
         );
         let residual_proj = stage.residual_proj.as_ref().expect("decoder stage has residual_proj");
         let residual_bsd = residual_proj.forward(down.xh_bsd.clone());
 
         // Chunk, run the inner H-Net, and smooth. `z_all` is `[carry, z̄…]`.
-        let (z_all_bkd, rest) = if down.plan.len == 0 {
+        let (z_all_bkd, eff_pad_bs, b_bs, truncated, rest) = if down.plan.len == 0 {
             // No position is kept, so the inner H-Net does not run.
             let rest = down.rest.unwrap_or_else(|| self.zero_caches_from(s + 1, batch, &device));
             routing.extend((s + 1..self.stages.len()).map(|_| Routing::absent(batch, &device)));
-            (down.carry_bd.unsqueeze_dim(1), rest)
+            (
+                down.carry_bd.unsqueeze_dim(1),
+                down.eff_pad_bs,
+                down.b_bs,
+                down.self_truncated,
+                rest,
+            )
         } else {
             let x_inner_bkd = chunk::gather_positions(down.xh_bsd.clone(), down.plan.src_bk.clone());
-            let (z_inner_bkd, rest) = self.forward_from(
+            let (z_inner_bkd, inner_trunc_bk, rest) = self.forward_from(
                 s + 1,
                 x_inner_bkd,
                 down.rest,
                 options,
                 down.plan.pad_bk.clone(),
                 None,
+                caps,
                 routing,
             );
+            let (eff_pad_bs, b_bs, smooth_pad_bk, truncated) = match inner_trunc_bk {
+                Some(inner_eff_pad_bk) => {
+                    let (eff_pad_bs, b_bs) = apply_inner_truncation(
+                        &down.plan.upto_bs,
+                        down.eff_pad_bs,
+                        down.b_bs,
+                        &inner_eff_pad_bk,
+                        &mut routing[down.routing_idx],
+                    );
+                    (Some(eff_pad_bs), b_bs, Some(inner_eff_pad_bk), true)
+                }
+                None => (down.eff_pad_bs, down.b_bs, down.plan.pad_bk.clone(), down.self_truncated),
+            };
             let p_bk = down.p_bs.clone().gather(1, down.plan.src_bk.clone());
             let zbar_bkd = smooth(
                 z_inner_bkd,
                 p_bk,
-                down.plan.pad_bk.clone(),
+                smooth_pad_bk,
                 down.carry_bd.clone(),
                 self.smooth_scan_block,
             );
-            (Tensor::cat(vec![down.carry_bd.unsqueeze_dim(1), zbar_bkd], 1), rest)
+            (
+                Tensor::cat(vec![down.carry_bd.unsqueeze_dim(1), zbar_bkd], 1),
+                eff_pad_bs,
+                b_bs,
+                truncated,
+                rest,
+            )
         };
         // The inner padding holds the state. So the last column is the last
         // real chunk of each row, or the carry for a row with none.
@@ -725,18 +952,20 @@ where
         // Dechunk, then decode.
         let (up_bsd, residual_bsd) =
             apply_dechunk_gate(stage.dechunk_gate.as_ref(), &down.xh_bsd, up_bsd, residual_bsd);
-        let z_bsd = confident(up_bsd, down.p_bs, down.b_bs, residual_bsd);
+        let z_bsd = confident(up_bsd, down.p_bs, b_bs, residual_bsd);
         let decoder = stage.decoder.as_ref().expect("decoder stage has decoder");
         let decoder_norm = stage.decoder_norm.as_ref().expect("decoder stage has decoder_norm");
-        let (y_bsd, dec) = decoder.forward(z_bsd, down.dec, options.0.clone(), None, pad_bs);
+        let (y_bsd, dec) = decoder.forward(z_bsd, down.dec, options.0.clone(), None, eff_pad_bs.clone());
         let y_bsd = narrow_last(decoder_norm.forward(y_bsd), d_in, stage.down_proj.as_ref());
+        let router = down.router.after_positions(down.xh_bsd, eff_pad_bs.as_ref());
+        let trunc_out = truncated.then(|| eff_pad_bs.expect("truncated stage has eff_pad_bs"));
 
         let mut caches = rest;
         caches.stages.insert(
             0,
-            HNetStageCache { encoder: down.enc, router: down.router, smooth_bd, decoder: dec },
+            HNetStageCache { encoder: down.enc, router, smooth_bd, decoder: dec },
         );
-        (y_bsd, caches)
+        (y_bsd, trunc_out, caches)
     }
 }
 

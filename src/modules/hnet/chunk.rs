@@ -32,28 +32,54 @@ pub(crate) struct ChunkPlan {
     /// The inner padding: `true` past the count of the row, `[batch, K]`.
     /// `None` when every row has `K` chunks.
     pub pad_bk: Option<Tensor<2, Bool>>,
+    /// The positions dropped by the stage cap, `[batch, sequence]`. It is
+    /// `true` from the `(cap + 1)`-th kept position on, and `None` when no
+    /// row exceeds `cap`.
+    pub tail_bs: Option<Tensor<2, Bool>>,
     /// `K`: the largest chunk count, rounded up to the multiple of the call.
     pub len: usize,
 }
 
 /// The [`ChunkPlan`] of a kept-position mask `[batch, sequence]` (`false` on
 /// every absent position). `K` is rounded up to a multiple of `multiple`, so
-/// that a run sees fewer distinct inner shapes. This reads the chunk counts to
-/// the host.
-pub(crate) fn plan(kept_bs: Tensor<2, Bool>, multiple: usize) -> ChunkPlan {
+/// that a run sees fewer distinct inner shapes. When `cap` is `Some(limit)`,
+/// each row keeps at most `limit` positions and any position from the
+/// `(limit + 1)`-th kept position on is marked in `tail_bs`. This reads the
+/// chunk counts to the host.
+pub(crate) fn plan(kept_bs: Tensor<2, Bool>, multiple: usize, cap: Option<usize>) -> ChunkPlan {
     let [batch, sequence] = kept_bs.dims();
     assert!(sequence > 0, "an H-Net call needs at least one position");
     assert!(multiple > 0, "the chunk-length multiple must be at least 1");
     let device = kept_bs.device();
-    let upto_bs = prefix_sum::<2, 3, Int>(kept_bs.clone().int(), 1);
-    let count_b1 = upto_bs.clone().narrow(1, sequence - 1, 1);
-    let counts: Vec<i64> = count_b1.clone().into_data().iter::<i64>().collect();
+    let upto_raw_bs = prefix_sum::<2, 3, Int>(kept_bs.clone().int(), 1);
+    let count_raw_b1 = upto_raw_bs.clone().narrow(1, sequence - 1, 1);
+    let raw_counts: Vec<i64> = count_raw_b1.clone().into_data().iter::<i64>().collect();
+
+    let (kept_bs, upto_bs, count_b1, counts, tail_bs) = match cap {
+        Some(limit) if raw_counts.iter().any(|&c| (c as usize) > limit) => {
+            let limit_i64 = limit as i64;
+            let tail_bs = upto_raw_bs.clone().greater_elem(limit_i64);
+            let kept_bs = kept_bs.bool_and(tail_bs.clone().bool_not());
+            let upto_bs = upto_raw_bs.clamp_max(limit_i64);
+            let count_b1 = count_raw_b1.clamp_max(limit_i64);
+            let counts: Vec<i64> = raw_counts.into_iter().map(|c| c.min(limit_i64)).collect();
+            (kept_bs, upto_bs, count_b1, counts, Some(tail_bs))
+        }
+        _ => (kept_bs, upto_raw_bs, count_raw_b1, raw_counts, None),
+    };
+
     let max = counts.iter().copied().max().unwrap_or(0) as usize;
     let len = max.div_ceil(multiple) * multiple;
     if len == 0 {
         // No chunk at all. The caller skips the inner H-Net and reads no
         // chunk, so `src_bk` only keeps a valid shape.
-        return ChunkPlan { src_bk: Tensor::zeros([batch, 1], &device), upto_bs, pad_bk: None, len };
+        return ChunkPlan {
+            src_bk: Tensor::zeros([batch, 1], &device),
+            upto_bs,
+            pad_bk: None,
+            tail_bs,
+            len,
+        };
     }
 
     // Each kept position writes its own position index into its chunk slot
@@ -74,7 +100,7 @@ pub(crate) fn plan(kept_bs: Tensor<2, Bool>, multiple: usize) -> ChunkPlan {
             .expand([batch, len])
             .greater_equal(count_b1.expand([batch, len]))
     });
-    ChunkPlan { src_bk, upto_bs, pad_bk, len }
+    ChunkPlan { src_bk, upto_bs, pad_bk, tail_bs, len }
 }
 
 /// The positions `src_bk` of `x_bsd`: `[batch, K, d]`.

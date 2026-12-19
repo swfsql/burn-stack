@@ -152,16 +152,18 @@ fn smooth_equals_the_sequential_ema() {
 fn chunk_plan_points_at_the_kept_positions() {
     let device = test_device();
     let b = Tensor::<2, Int>::from_data([[1, 0, 1, 1, 0], [1, 0, 0, 0, 0]], &device).equal_elem(1);
-    let p = plan(b.clone(), 1);
+    let p = plan(b.clone(), 1, None);
     assert_eq!(p.len, 3);
+    assert!(p.tail_bs.is_none());
     let src: Vec<i64> = p.src_bk.into_data().iter::<i64>().collect();
     assert_eq!(src, vec![0, 2, 3, 0, 0, 0]);
     let upto: Vec<i64> = p.upto_bs.into_data().iter::<i64>().collect();
     assert_eq!(upto, vec![1, 1, 2, 3, 3, 1, 1, 1, 1, 1]);
     assert_eq!(bools(p.pad_bk.unwrap()), vec![false, false, false, false, true, true]);
 
-    let p4 = plan(b, 4);
+    let p4 = plan(b, 4, None);
     assert_eq!(p4.len, 4, "the count rounds up to the multiple");
+    assert!(p4.tail_bs.is_none());
     assert_eq!(bools(p4.pad_bk.unwrap()), vec![false, false, false, true, false, true, true, true]);
 }
 
@@ -2393,5 +2395,418 @@ fn width_proj_zero_init_and_step_parity() {
         assert!(cache_diff(c_fwd.clone(), c_step) < dtype_tol(TOL), "{mode:?}: caches");
         let g_step = (y_step * w.clone()).sum().backward();
         assert_param_grads_match(&net, &g_fwd, &g_step, false, &format!("width_proj {mode:?}"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-stage chunk caps
+// ---------------------------------------------------------------------------
+
+/// Set a positive bias on `MlpPredictor` or `DeltaMlp` routers so stages keep
+/// many positions and exercise chunk-cap truncation deterministically.
+fn bias_routers_high(net: &mut Net, bias: f32) {
+    for stage in &mut net.stages {
+        match &mut stage.router {
+            Router::MlpPredictor(r) => {
+                r.fc2.bias = r.fc2.bias.clone().map(|b| {
+                    b.map(|t| Tensor::full(t.shape(), bias, &t.device()).set_require_grad(t.is_require_grad()))
+                });
+            }
+            Router::DeltaMlp(r) => {
+                r.fc2.bias = r.fc2.bias.clone().map(|b| {
+                    b.map(|t| Tensor::full(t.shape(), bias, &t.device()).set_require_grad(t.is_require_grad()))
+                });
+            }
+            Router::Predictor(r) => {
+                r.proj.weight = r.proj.weight.clone().map(|w| {
+                    Tensor::random(w.shape(), Distribution::Normal(0.0, 0.3), &w.device())
+                        .set_require_grad(w.is_require_grad())
+                });
+                r.proj.bias = r.proj.bias.clone().map(|b| {
+                    b.map(|t| Tensor::full(t.shape(), bias, &t.device()).set_require_grad(t.is_require_grad()))
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Real token length of each row from a right-padding mask `[batch, seq]`.
+fn valid_lengths(pad_bs: &Tensor<2, Bool>) -> Vec<usize> {
+    let [batch, seq] = pad_bs.dims();
+    let flat = bools(pad_bs.clone());
+    (0..batch)
+        .map(|b| {
+            let row = &flat[b * seq..(b + 1) * seq];
+            let first_pad = row.iter().position(|&p| p).unwrap_or(seq);
+            assert!(row[first_pad..].iter().all(|&p| p), "row {b}: pad mask must be right padding");
+            first_pad
+        })
+        .collect()
+}
+
+/// `ChunkCap::limit` resolves each variant and rejects invalid fractions.
+#[test]
+fn chunk_cap_limit_resolves_and_validates() {
+    assert_eq!(ChunkCap::PerRow(5).limit(3, 20), 5);
+    assert_eq!(ChunkCap::PerRow(0).limit(3, 20), 0);
+    assert_eq!(ChunkCap::BatchTokens(10).limit(3, 20), 3);
+    assert_eq!(ChunkCap::BatchTokens(2).limit(3, 20), 0);
+    assert_eq!(ChunkCap::Fraction(0.5).limit(2, 10), 5);
+    assert_eq!(ChunkCap::Fraction(0.25).limit(2, 5), 2);
+    assert_eq!(ChunkCap::Fraction(0.0).limit(2, 10), 0);
+    assert_eq!(ChunkCap::Fraction(1.0).limit(2, 10), 10);
+
+    for bad in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
+        let res = std::panic::catch_unwind(|| ChunkCap::Fraction(bad).limit(1, 10));
+        assert!(res.is_err(), "Fraction({bad}) must panic");
+    }
+    let bad_shape = HNetShape::new(
+        vec![HNetStageShape::with_stacks(NetworkShape::new(1), NetworkShape::new(1))
+            .with_chunk_cap(Some(ChunkCap::Fraction(1.5)))],
+        NetworkShape::new(1),
+    );
+    let device = test_device();
+    let init_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        bad_shape.init(&[RefBlockConfig::new(4)], &RefBlockConfig::new(4), &device)
+    }));
+    assert!(init_res.is_err(), "invalid Fraction in HNetStageShape must panic on init");
+}
+
+/// `chunk::plan` caps only overflowing rows and marks `tail_bs` from the
+/// `(limit + 1)`-th kept position on.
+#[test]
+fn chunk_plan_with_cap_truncates_only_overflowing_rows() {
+    let device = test_device();
+    // Row 0 keeps 4 positions (0, 2, 3, 5). Row 1 keeps 2 positions (0, 2).
+    let b = Tensor::<2, Int>::from_data([[1, 0, 1, 1, 0, 1], [1, 0, 1, 0, 0, 0]], &device).equal_elem(1);
+
+    let uncapped = plan(b.clone(), 1, Some(4));
+    assert_eq!(uncapped.len, 4);
+    assert!(uncapped.tail_bs.is_none());
+
+    let capped = plan(b.clone(), 1, Some(2));
+    assert_eq!(capped.len, 2);
+    assert!(capped.pad_bk.is_none());
+    let src: Vec<i64> = capped.src_bk.into_data().iter::<i64>().collect();
+    assert_eq!(src, vec![0, 2, 0, 2]);
+    let upto: Vec<i64> = capped.upto_bs.into_data().iter::<i64>().collect();
+    assert_eq!(upto, vec![1, 1, 2, 2, 2, 2, 1, 1, 2, 2, 2, 2]);
+    // Row 0 drops positions 3..6 (starting at the 3rd kept position). Row 1 is untouched.
+    assert_eq!(
+        bools(capped.tail_bs.unwrap()),
+        vec![false, false, false, true, true, true, false, false, false, false, false, false],
+    );
+
+    let zero = plan(b, 2, Some(0));
+    assert_eq!(zero.len, 0);
+    assert!(zero.pad_bk.is_none());
+    assert_eq!(bools(zero.tail_bs.unwrap()), vec![true; 12]);
+}
+
+/// A capped single-stage H-Net matches an uncapped shorter prefix on outputs,
+/// kept positions, ratio loss and parameter gradients.
+#[test]
+fn chunk_cap_single_stage_matches_prefix_outputs_and_gradients() {
+    let device = test_device().autodiff();
+    for (tag, mode, kind) in [
+        ("Start/Cosine", RoutingMode::Start, RouterKind::Cosine),
+        ("End/MlpPredictor", RoutingMode::End, RouterKind::MlpPredictor),
+    ] {
+        let mut hnet_shape = shape_with_routers(&[(mode, kind)]);
+        hnet_shape.stages[0].chunk_cap = Some(ChunkCap::PerRow(3));
+        let mut net = init_net(&hnet_shape, &[8], 10, &device);
+        bias_routers_high(&mut net, 1.5);
+
+        // Two rows in one batch so both overflowing and shorter sequences run together.
+        let x = randn([2, 14, 8], &device);
+        let w = randn([2, 14, 8], &device);
+
+        // Uncapped override disables the default stage cap.
+        let (y_uncapped, _, r_uncapped) =
+            net.forward_with_caps(x.clone(), None, ((), ()), None, &[None]);
+        assert!(r_uncapped[0].pad_bs.is_none(), "{tag}: uncapped override must not pad");
+        let raw_kept = bools(r_uncapped[0].kept_bs.clone());
+        let raw_counts: Vec<usize> = (0..2)
+            .map(|b| raw_kept[b * 14..(b + 1) * 14].iter().filter(|&&k| k).count())
+            .collect();
+        assert!(raw_counts.iter().all(|&c| c > 3), "{tag}: test requires overflow, got {raw_counts:?}");
+
+        // Default `forward` applies `stage.chunk_cap` and matches explicit `forward_with_caps`.
+        let (y_cap, _, r_cap) = net.forward(x.clone(), None, ((), ()), None);
+        let (y_cap2, _, _) =
+            net.forward_with_caps(x.clone(), None, ((), ()), None, &[Some(ChunkCap::PerRow(3))]);
+        assert!(max_rel_diff(y_cap.clone(), y_cap2) < dtype_tol(TOL), "{tag}: default matches override");
+        let _ = y_uncapped;
+
+        let pad_bs = r_cap[0].pad_bs.clone().expect("overflowing batch produces pad_bs");
+        let lens = valid_lengths(&pad_bs);
+        for (b, &len) in lens.iter().enumerate() {
+            assert!(len > 0 && len < 14, "{tag}: row {b} must truncate cleanly, got len={len}");
+            let kept_row: Vec<bool> = bools(r_cap[0].kept_bs.clone())[b * 14..(b + 1) * 14].to_vec();
+            assert_eq!(kept_row.iter().filter(|&&k| k).count(), 3, "{tag}: row {b} kept count");
+            assert!(kept_row[len..].iter().all(|&k| !k), "{tag}: tail kept positions must be false");
+
+            // Single-row capped run matches an uncapped run on `0..len` on outputs and gradients.
+            let xb = x.clone().narrow(0, b, 1);
+            let wb = w.clone().narrow(0, b, 1);
+            let (yb_cap, _, rb_cap) = net.forward(xb.clone(), None, ((), ()), None);
+            let pb = rb_cap[0].pad_bs.clone().unwrap();
+            let real_b = pb.bool_not().float().unsqueeze_dim::<3>(2);
+            let loss_cap = (yb_cap.clone() * wb.clone() * real_b).sum() + rb_cap[0].ratio_loss(3.0).sum();
+            let g_cap = loss_cap.backward();
+
+            let x_short = xb.narrow(1, 0, len);
+            let w_short = wb.narrow(1, 0, len);
+            let (yb_ref, _, rb_ref) =
+                net.forward_with_caps(x_short, None, ((), ()), None, &[None]);
+            let loss_ref = (yb_ref.clone() * w_short).sum() + rb_ref[0].ratio_loss(3.0).sum();
+            let g_ref = loss_ref.backward();
+
+            assert!(
+                max_rel_diff(yb_cap.narrow(1, 0, len), yb_ref) < dtype_tol(TOL),
+                "{tag} row {b}: prefix outputs must match shorter uncapped sequence",
+            );
+            assert_eq!(
+                bools(rb_cap[0].kept_bs.clone().narrow(1, 0, len)),
+                bools(rb_ref[0].kept_bs.clone()),
+                "{tag} row {b}: prefix kept_bs must match",
+            );
+            assert_param_grads_match(&net, &g_cap, &g_ref, false, &format!("{tag} row {b}"));
+        }
+    }
+}
+
+/// In a 2-stage H-Net, overflow at stage 1 propagates upward into stage 0.
+/// The unmasked prefix matches an uncapped shorter sequence on outputs and
+/// gradients.
+#[test]
+fn chunk_cap_two_stage_propagates_inner_truncation_upward() {
+    let device = test_device().autodiff();
+    let mut hnet_shape = shape_with_routers(&[
+        (RoutingMode::End, RouterKind::MlpPredictor),
+        (RoutingMode::End, RouterKind::MlpPredictor),
+    ]);
+    // Stage 0 has no cap. Stage 1 caps at 2 chunks per row.
+    hnet_shape.stages[1].chunk_cap = Some(ChunkCap::PerRow(2));
+    let mut net = init_net(&hnet_shape, &[6, 8], 10, &device);
+    bias_routers_high(&mut net, 1.5);
+
+    let x = randn([1, 16, 6], &device);
+    let w = randn([1, 16, 6], &device);
+
+    let (y_cap, _, r_cap) = net.forward(x.clone(), None, ((), ()), None);
+    let pad0 = r_cap[0].pad_bs.clone().expect("stage 1 overflow must propagate to stage 0 pad_bs");
+    let len0 = valid_lengths(&pad0)[0];
+    assert!(len0 > 0 && len0 < 16, "expected stage-1 truncation inside 1..16, got {len0}");
+
+    // Stage 1 kept at most 2 positions, and stage 0 kept mask is false on its masked tail.
+    let kept1_count = bools(r_cap[1].kept_bs.clone()).iter().filter(|&&k| k).count();
+    assert_eq!(kept1_count, 2, "stage 1 must keep exactly 2 positions");
+    let kept0 = bools(r_cap[0].kept_bs.clone());
+    assert!(kept0[len0..].iter().all(|&k| !k), "stage 0 masked tail must have kept = false");
+
+    let real0 = pad0.bool_not().float().unsqueeze_dim::<3>(2);
+    let loss_cap = (y_cap.clone() * w.clone() * real0).sum()
+        + r_cap[0].ratio_loss(2.0).sum()
+        + r_cap[1].ratio_loss(2.0).sum();
+    let g_cap = loss_cap.backward();
+
+    let (y_ref, _, r_ref) =
+        net.forward_with_caps(x.narrow(1, 0, len0), None, ((), ()), None, &[None, None]);
+    let loss_ref = (y_ref.clone() * w.narrow(1, 0, len0)).sum()
+        + r_ref[0].ratio_loss(2.0).sum()
+        + r_ref[1].ratio_loss(2.0).sum();
+    let g_ref = loss_ref.backward();
+
+    assert!(
+        max_rel_diff(y_cap.narrow(1, 0, len0), y_ref) < dtype_tol(TOL),
+        "2-stage prefix outputs must match shorter uncapped sequence",
+    );
+    assert_eq!(
+        bools(r_cap[0].kept_bs.clone().narrow(1, 0, len0)),
+        bools(r_ref[0].kept_bs.clone()),
+        "2-stage stage 0 prefix kept_bs must match",
+    );
+    assert_param_grads_match(&net, &g_cap, &g_ref, false, "2-stage inner truncation");
+}
+
+/// `ChunkCap::PerRow(0)`, `BatchTokens`, `Fraction`, `forward_main_with_caps`
+/// and `HNetVocabNetwork::forward_opened_with_caps` all enforce their bounds.
+#[test]
+fn chunk_cap_variants_zero_cap_forward_main_and_vocab_opened() {
+    let device = test_device().autodiff();
+
+    // 1. PerRow(0) on End mode skips the inner H-Net cleanly and masks from the first kept position.
+    let hnet_shape = shape_with_routers(&[(RoutingMode::End, RouterKind::MlpPredictor)]);
+    let mut net = init_net(&hnet_shape, &[6], 8, &device);
+    bias_routers_high(&mut net, 0.4);
+    let x = randn([2, 10, 6], &device);
+    let (y_zero, _, r_zero) =
+        net.forward_with_caps(x.clone(), None, ((), ()), None, &[Some(ChunkCap::PerRow(0))]);
+    assert!(bools(r_zero[0].kept_bs.clone()).iter().all(|&k| !k));
+    if let Some(pad0) = &r_zero[0].pad_bs {
+        for (b, &len) in valid_lengths(pad0).iter().enumerate() {
+            if len > 0 {
+                let (y_short, _, _) =
+                    net.forward_with_caps(x.clone().narrow(0, b, 1).narrow(1, 0, len), None, ((), ()), None, &[None]);
+                assert!(
+                    max_rel_diff(y_zero.clone().narrow(0, b, 1).narrow(1, 0, len), y_short) < dtype_tol(TOL),
+                    "PerRow(0) prefix must match shorter uncapped run",
+                );
+            }
+        }
+    }
+
+    // 2. BatchTokens and Fraction on a 2-stage decoder-less `forward_main`.
+    for dg in [DownsampleGrad::None, DownsampleGrad::ScaleKeptSte, DownsampleGrad::SmoothDownsampled] {
+        let dl_shape = decoderless_shape(&[
+            (RoutingMode::End, RouterKind::MlpPredictor, dg),
+            (RoutingMode::End, RouterKind::MlpPredictor, dg),
+        ]);
+        let mut dl_net = dl_shape.init(&[RefBlockConfig::new(6), RefBlockConfig::new(8)], &RefBlockConfig::new(10), &device);
+        bias_routers_high(&mut dl_net, 1.5);
+        let x2 = randn([2, 12, 6], &device);
+        // BatchTokens(6) on batch=2 gives limit 3 per row on stage 0. Fraction(0.5) on stage 1 gives limit 2.
+        let caps = [Some(ChunkCap::BatchTokens(6)), Some(ChunkCap::Fraction(0.5))];
+        let (y_main, pad_main, _, r_main) =
+            dl_net.forward_main_with_caps(x2.clone(), None, ((), ()), None, &caps);
+        assert!(y_main.dims()[1] <= 2, "{dg:?}: inner main length must obey stage 1 cap");
+        assert!(r_main[0].pad_bs.is_some(), "{dg:?}: truncation must mark routing[0].pad_bs");
+        let loss = match pad_main {
+            Some(p) => (y_main * p.bool_not().float().unsqueeze_dim::<3>(2)).sum(),
+            None => y_main.sum(),
+        } + r_main[0].ratio_loss(2.0).sum()
+            + r_main[1].ratio_loss(2.0).sum();
+        let _grads = loss.backward();
+    }
+
+    // 3. HNetVocabNetwork::forward_opened_with_caps with start embeddings.
+    let mut s0 = HNetStageShape::with_stacks(NetworkShape::new(1), NetworkShape::new(1))
+        .with_routing_mode(RoutingMode::End)
+        .with_router_kind(RouterKind::MlpPredictor)
+        .with_chunk_cap(Some(ChunkCap::PerRow(3)));
+    s0.learnable_init_smooth = true;
+    let vocab_shape = HNetVocabShape::new(HNetShape::new(vec![s0], NetworkShape::new(1)), 12)
+        .with_missing_lm_head(true)
+        .with_n_start_embeddings(2)
+        .with_force_end_on_start(true);
+    let mut vnet = vocab_shape.init(&[RefBlockConfig::new(6)], &RefBlockConfig::new(6), &device);
+    bias_routers_high(&mut vnet.hnet, 1.5);
+    let toks = Tensor::<3, Int>::zeros([2, 10, 2], &device);
+    let (logits_cap, _, r_cap) = vnet.forward_opened(toks.clone(), ((), ()), None);
+    assert_eq!(logits_cap.dims()[1], 12);
+    let pad = r_cap[0].pad_bs.clone().expect("default cap truncates forward_opened");
+    assert_eq!(pad.dims(), [2, 12]);
+    let (_, _, r_uncap) = vnet.forward_opened_with_caps(toks, ((), ()), None, &[None]);
+    assert!(r_uncap[0].pad_bs.is_none(), "override &[None] disables configured cap");
+}
+
+/// `ChunkCap` works on bidirectional blocks, caps inner length and yields
+/// finite gradients.
+#[test]
+fn chunk_cap_works_with_bidirectional_blocks() {
+    use crate::modules::{BidiBlock, BidiBlockConfig, OutputMergeConfig};
+
+    let device = test_device().autodiff();
+    let stage_shape = HNetStageShape::with_stacks(NetworkShape::new(1), NetworkShape::new(1))
+        .with_routing_mode(RoutingMode::End)
+        .with_router_kind(RouterKind::MlpPredictor)
+        .with_chunk_cap(Some(ChunkCap::PerRow(3)));
+    let hnet_shape = HNetShape::new(vec![stage_shape], NetworkShape::new(1));
+    let bidi = BidiBlockConfig::new(RefBlockConfig::new(6), OutputMergeConfig::Mean);
+    let mut net: HNet<BidiBlock<RefBlock>, BidiBlock<RefBlock>> = hnet_shape.init(&[bidi.clone()], &bidi, &device);
+    if let Router::MlpPredictor(r) = &mut net.stages[0].router {
+        r.fc2.bias = r.fc2.bias.clone().map(|b| {
+            b.map(|t| Tensor::full(t.shape(), 1.5, &t.device()).set_require_grad(t.is_require_grad()))
+        });
+    }
+
+    let x = randn([2, 12, 6], &device);
+    let (y, _, routing) = net.forward(x, None, ((), ()), None);
+    let pad = routing[0].pad_bs.clone().expect("bidi H-Net must truncate overflowing rows");
+    for (b, &len) in valid_lengths(&pad).iter().enumerate() {
+        assert!(len < 12, "row {b}: expected truncation under high router bias");
+    }
+    let kept = bools(routing[0].kept_bs.clone());
+    for b in 0..2 {
+        assert_eq!(kept[b * 12..(b + 1) * 12].iter().filter(|&&k| k).count(), 3);
+    }
+    let real = pad.bool_not().float().unsqueeze_dim::<3>(2);
+    let loss = (y * real).sum() + routing[0].ratio_loss(2.0).sum();
+    let grads = loss.backward();
+    let Router::MlpPredictor(r) = &net.stages[0].router else { unreachable!() };
+    let bias_grad = r.fc2.bias.as_ref().unwrap().val().grad(&grads).expect("router bias gradient");
+    let g_max = bias_grad.abs().max().into_scalar::<f32>();
+    assert!(g_max.is_finite(), "bidi capped gradient must be finite, got {g_max}");
+}
+
+/// `HNetStageShape::chunk_cap` survives JSON round-trips for every variant,
+/// and JSON without `chunk_cap` loads as `None`.
+#[test]
+fn chunk_cap_config_json_round_trip_and_backward_compat() {
+    use burn::config::config_to_json;
+
+    let stack = || NetworkShape::new(1);
+    for cap in [
+        None,
+        Some(ChunkCap::PerRow(64)),
+        Some(ChunkCap::BatchTokens(2048)),
+        Some(ChunkCap::Fraction(0.5)),
+    ] {
+        let stage = HNetStageShape::with_stacks(stack(), stack()).with_chunk_cap(cap);
+        let json = config_to_json(&stage);
+        let parsed = HNetStageShape::load_binary(json.as_bytes()).expect("chunk_cap JSON parses");
+        assert_eq!(parsed.chunk_cap, cap);
+    }
+
+    // Legacy JSON without `chunk_cap` loads with `chunk_cap == None`.
+    let stage = HNetStageShape::with_stacks(stack(), stack());
+    let json = config_to_json(&stage);
+    let legacy: String = json.lines().filter(|l| !l.contains("\"chunk_cap\"")).collect::<Vec<_>>().join("\n");
+    let legacy = legacy.replace(",\n}", "\n}");
+    let parsed = HNetStageShape::load_binary(legacy.as_bytes()).expect("legacy JSON without chunk_cap parses");
+    assert_eq!(parsed.chunk_cap, None);
+}
+
+/// A padded batch with mixed rows under `chunk_multiple > 1` isolates each
+/// row in a 2-stage H-Net.
+#[test]
+fn chunk_cap_mixed_padded_batch_with_chunk_multiple_isolates_rows() {
+    let device = test_device();
+    let mut hnet_shape = shape_with_routers(&[
+        (RoutingMode::End, RouterKind::MlpPredictor),
+        (RoutingMode::End, RouterKind::MlpPredictor),
+    ])
+    .with_chunk_multiple(4);
+    hnet_shape.stages[1].chunk_cap = Some(ChunkCap::PerRow(2));
+    let mut net = init_net(&hnet_shape, &[6, 8], 10, &device);
+    bias_routers_high(&mut net, 1.5);
+
+    let x = randn([3, 16, 6], &device);
+    // Row 0 has 16 real tokens and overflows stage 1. Row 1 has 2 real tokens
+    // and stays below the cap. Row 2 has 0 real tokens.
+    let pad_in = right_pad(&[16, 2, 0], 16, &device);
+    let (y_batch, _, r_batch) = net.forward(x.clone(), None, ((), ()), Some(pad_in));
+    let pad0 = r_batch[0].pad_bs.clone().expect("mixed batch must produce pad_bs");
+    let lens = valid_lengths(&pad0);
+    assert!(lens[0] > 0 && lens[0] < 16, "row 0 must truncate, got {}", lens[0]);
+    assert_eq!(lens[1], 2, "short row 1 must stay untouched");
+    assert_eq!(lens[2], 0, "empty row 2 must stay empty");
+
+    // Each non-empty row matches an uncapped single-row forward over its valid prefix.
+    for b in [0, 1] {
+        let len = lens[b];
+        let (y_ref, _, _) = net.forward_with_caps(
+            x.clone().narrow(0, b, 1).narrow(1, 0, len),
+            None,
+            ((), ()),
+            None,
+            &[None, None],
+        );
+        assert!(
+            max_rel_diff(y_batch.clone().narrow(0, b, 1).narrow(1, 0, len), y_ref) < dtype_tol(TOL),
+            "row {b}: mixed padded batch output must match single-row prefix",
+        );
     }
 }

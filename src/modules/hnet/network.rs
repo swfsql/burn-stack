@@ -1,7 +1,7 @@
 //! A language model over an [`HNet`]: the token input and output maps of
 //! [`VocabNetwork`](crate::modules::VocabNetwork) around an H-Net backbone.
 
-use crate::modules::hnet::{HNet, HNetCaches, Routing, StepMode};
+use crate::modules::hnet::{ChunkCap, HNet, HNetCaches, Routing, StepMode};
 use crate::modules::network::{apply_vocab_heads, embed_pairs};
 use crate::modules::{Block, CausalBlock};
 use burn::module::Param;
@@ -67,6 +67,22 @@ where
         (self.heads(y), caches, routing)
     }
 
+    /// [`Self::forward`] with per-stage [`ChunkCap`] overrides (`caps`, one
+    /// per stage, outermost first). Pass `None` entries to disable caps for
+    /// this call.
+    pub fn forward_with_caps(
+        &self,
+        x: Tensor<3, Int>,
+        caches: Option<HNetCaches<E, M>>,
+        options: (E::Options, M::Options),
+        pad: Option<Tensor<2, Bool>>,
+        caps: &[Option<ChunkCap>],
+    ) -> (Tensor<3>, HNetCaches<E, M>, Vec<Routing>) {
+        let x = embed_pairs(&self.embedding, &self.flag_embedding, x);
+        let (y, caches, routing) = self.hnet.forward_with_caps(x, caches, options, pad, caps);
+        (self.heads(y), caches, routing)
+    }
+
     /// The number of start embeddings.
     pub fn n_start(&self) -> usize {
         self.start_emb.as_ref().map_or(0, |emb| emb.dims()[0])
@@ -83,6 +99,29 @@ where
         x: Tensor<3, Int>,
         options: (E::Options, M::Options),
         pad: Option<Tensor<2, Bool>>,
+    ) -> (Tensor<3>, HNetCaches<E, M>, Vec<Routing>) {
+        self.forward_opened_impl(x, options, pad, None)
+    }
+
+    /// [`Self::forward_opened`] with per-stage [`ChunkCap`] overrides (`caps`,
+    /// one per stage, outermost first). Pass `None` entries to disable caps
+    /// for this call.
+    pub fn forward_opened_with_caps(
+        &self,
+        x: Tensor<3, Int>,
+        options: (E::Options, M::Options),
+        pad: Option<Tensor<2, Bool>>,
+        caps: &[Option<ChunkCap>],
+    ) -> (Tensor<3>, HNetCaches<E, M>, Vec<Routing>) {
+        self.forward_opened_impl(x, options, pad, Some(caps))
+    }
+
+    fn forward_opened_impl(
+        &self,
+        x: Tensor<3, Int>,
+        options: (E::Options, M::Options),
+        pad: Option<Tensor<2, Bool>>,
+        caps: Option<&[Option<ChunkCap>]>,
     ) -> (Tensor<3>, HNetCaches<E, M>, Vec<Routing>) {
         let x = embed_pairs(&self.embedding, &self.flag_embedding, x);
         let [batch, _sequence, d] = x.dims();
@@ -103,7 +142,8 @@ where
                 .checked_sub(1)
                 .expect("force_end_on_start requires at least one start embedding")
         });
-        let (y, caches, routing) = self.hnet.forward_with_forced_pos(x, None, options, pad, force_pos);
+        let (y, caches, routing) =
+            self.hnet.forward_with_forced_pos(x, None, options, pad, force_pos, caps);
         (self.heads(y), caches, routing)
     }
 

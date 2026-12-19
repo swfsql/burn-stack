@@ -21,7 +21,8 @@
 //! start at zero.
 
 use crate::modules::hnet::{
-    DownsampleGrad, HNet, HNetMain, HNetStage, HNetVocabNetwork, Router, RouterKind, RoutingMode,
+    ChunkCap, DownsampleGrad, HNet, HNetMain, HNetStage, HNetVocabNetwork, Router, RouterKind,
+    RoutingMode,
 };
 use crate::modules::network::padded_vocab;
 use crate::modules::{BlockConfig, Layers, NetworkShape, RmsNormConfig};
@@ -63,6 +64,10 @@ pub struct HNetStageShape {
     /// init so `2·σ(0) = 1.0`) scaling `(up, residual)` before combining.
     #[config(default = false)]
     pub gated_dechunk: bool,
+    /// Optional default cap on the kept positions per row in `forward` and
+    /// `forward_main` ([`ChunkCap`]).
+    #[config(default = "None")]
+    pub chunk_cap: Option<ChunkCap>,
 }
 
 impl HNetStageShape {
@@ -195,6 +200,9 @@ impl HNetShape {
                     shape.decoder.is_none() || shape.downsample_grad == DownsampleGrad::None,
                     "stage {s}: non-None DownsampleGrad requires a decoder-less stage",
                 );
+                if let Some(cap) = shape.chunk_cap {
+                    cap.validate();
+                }
                 let d = block.d_model();
                 let (pad_dimension, up_proj, down_proj) = width_transition(d_in, d);
                 let (residual_proj, dechunk_gate, decoder, decoder_norm) = match &shape.decoder {
@@ -216,6 +224,7 @@ impl HNetShape {
                     routing_mode: shape.routing_mode,
                     force_last: shape.force_last,
                     downsample_grad: shape.downsample_grad,
+                    chunk_cap: shape.chunk_cap,
                     init_smooth: shape
                         .learnable_init_smooth
                         .then(|| Param::from_tensor(Tensor::zeros([d], device))),
