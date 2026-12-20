@@ -297,6 +297,14 @@ pub struct HNet<E: Module, M: Module> {
     /// The length of a scan block of the smoothing ([`smooth()`]), in chunks.
     #[module(skip)]
     pub smooth_scan_block: usize,
+    /// Keep every non-padded position of every stage in `forward` and
+    /// `forward_main` before applying [`ChunkCap`].
+    ///
+    /// The router still runs so its activations stay in the autodiff graph.
+    /// Set this to `true` to exercise worst-case VRAM at each stage cap.
+    /// Does not affect `step`.
+    #[module(skip)]
+    pub force_keep_all: bool,
 }
 
 /// Widen `x` with either a learned `up_proj` (`[x, up_proj(x)]`) or the static
@@ -659,7 +667,11 @@ where
         if stage.force_last {
             p_bs = force_last_real(p_bs, pad_bs);
         }
-        let b_bs = p_bs.clone().greater_elem(0.5);
+        let b_bs = if self.force_keep_all {
+            Tensor::<2, Int>::zeros([batch, sequence], &device).equal_elem(0)
+        } else {
+            p_bs.clone().greater_elem(0.5)
+        };
         let b_bs = match pad_bs {
             Some(pad_bs) => b_bs.bool_and(pad_bs.clone().bool_not()),
             None => b_bs,

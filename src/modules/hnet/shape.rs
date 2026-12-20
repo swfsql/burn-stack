@@ -250,6 +250,7 @@ impl HNetShape {
             },
             chunk_multiple: self.chunk_multiple,
             smooth_scan_block: self.smooth_scan_block,
+            force_keep_all: false,
         }
     }
 

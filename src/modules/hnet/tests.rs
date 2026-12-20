@@ -2810,3 +2810,55 @@ fn chunk_cap_mixed_padded_batch_with_chunk_multiple_isolates_rows() {
         );
     }
 }
+
+/// `force_keep_all` keeps every real position before applying `ChunkCap` and
+/// leaves router activations in the autodiff graph.
+#[test]
+fn force_keep_all_exercises_stage_caps_and_keeps_router_gradients() {
+    let device = test_device().autodiff();
+    // Zero-init Predictor routers produce p = 0.5 everywhere and keep zero
+    // positions on their own.
+    let hnet_shape = shape_with_routers(&[
+        (RoutingMode::End, RouterKind::Predictor),
+        (RoutingMode::End, RouterKind::Predictor),
+    ]);
+    let mut net = init_net(&hnet_shape, &[6, 8], 10, &device);
+    assert!(!net.force_keep_all, "force_keep_all defaults to false");
+
+    let x = randn([2, 10, 6], &device);
+    let pad_in = right_pad(&[10, 7], 10, &device);
+
+    // Without `force_keep_all`, zero-init predictors keep nothing.
+    let (y_empty, _, _, _) = net.forward_main(x.clone(), None, ((), ()), Some(pad_in.clone()));
+    assert_eq!(y_empty.dims()[1], 0);
+
+    // With `force_keep_all` and no caps, every real position enters the inner
+    // stages while padded positions stay false.
+    net.force_keep_all = true;
+    let (y_full, _, _, r_full) = net.forward_main(x.clone(), None, ((), ()), Some(pad_in.clone()));
+    assert_eq!(y_full.dims()[1], 10);
+    let kept0 = bools(r_full[0].kept_bs.clone());
+    assert_eq!(kept0[0..10].iter().filter(|&&k| k).count(), 10);
+    assert_eq!(kept0[10..20].iter().filter(|&&k| k).count(), 7);
+    assert!(kept0[17..20].iter().all(|&k| !k), "padded positions stay false");
+
+    // With `force_keep_all` and caps [5, 3], each stage hits its exact cap and
+    // backward reaches both the main stack and the routers.
+    let caps = [Some(ChunkCap::PerRow(5)), Some(ChunkCap::PerRow(3))];
+    let (y_main_cap, _, _, _) =
+        net.forward_main_with_caps(x.clone(), None, ((), ()), Some(pad_in.clone()), &caps);
+    assert_eq!(y_main_cap.dims()[1], 3);
+
+    let (y_fwd, _, r_fwd) = net.forward_with_caps(x, None, ((), ()), Some(pad_in), &caps);
+    let pad0 = r_fwd[0].pad_bs.clone().expect("caps truncate overflowing rows");
+    assert_eq!(valid_lengths(&pad0), vec![3, 3]);
+    let real0 = pad0.bool_not().float().unsqueeze_dim::<3>(2);
+    let loss = (y_fwd * real0).sum() + r_fwd[0].ratio_loss(2.0).sum() + r_fwd[1].ratio_loss(2.0).sum();
+    let grads = loss.backward();
+    let g_router0 = grad_max_abs(&net, &grads, "stages.0.router.Predictor.proj.bias").unwrap();
+    let g_router1 = grad_max_abs(&net, &grads, "stages.1.router.Predictor.proj.bias").unwrap();
+    let g_main = grad_max_abs(&net, &grads, "main.norm.gamma").unwrap();
+    assert!(g_router0 > 0.0 && g_router0.is_finite(), "stage 0 router grad: {g_router0}");
+    assert!(g_router1 > 0.0 && g_router1.is_finite(), "stage 1 router grad: {g_router1}");
+    assert!(g_main > 0.0 && g_main.is_finite(), "main stack grad: {g_main}");
+}

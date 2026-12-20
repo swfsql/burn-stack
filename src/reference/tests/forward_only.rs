@@ -161,12 +161,13 @@ fn forward_only_main(main: HNetMain<RefBlock>) -> HNetMain<ForwardOnlyBlock> {
 
 /// `net` with the same weights, over its blocks with only the forward.
 fn forward_only_hnet(net: HNet<RefBlock, RefBlock>) -> HNet<ForwardOnlyBlock, ForwardOnlyBlock> {
-    let HNet { stages, main, chunk_multiple, smooth_scan_block } = net;
+    let HNet { stages, main, chunk_multiple, smooth_scan_block, force_keep_all } = net;
     HNet {
         stages: stages.into_iter().map(forward_only_stage).collect(),
         main: forward_only_main(main),
         chunk_multiple,
         smooth_scan_block,
+        force_keep_all,
     }
 }
 
