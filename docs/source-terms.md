@@ -17,7 +17,7 @@ of our own code gives the item name.
 |---|---|
 | `HN/` | `../papers/hnet/`: "Dynamic Chunking for End-to-End Hierarchical Sequence Modeling" |
 | `HNM` | `../papers/hnet/sections/2_method_v2.tex` |
-| `MGR` | `../papers/multi-gate-res/tex/main.tex`: "Multi-Gate Residuals" |
+| `MGR` | `../papers/residuals/multi-gate-res/tex/main.tex`: "Multi-Gate Residuals" |
 
 In the tables, **bold** marks a term of `GLOSSARY.md`.
 

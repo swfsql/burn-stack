@@ -37,7 +37,7 @@ Feature flags (`Cargo.toml` holds the full list):
 - `GLOSSARY.md`: domain terms. `docs/adr/`: architectural decisions.
 - `docs/source-terms.md`: H-Net and Multi-Gate Residuals paper terms mapped to
   ours. Read it before porting from `../papers/hnet/`, `../py/goombalab/hnet/`
-  or `../papers/multi-gate-res/tex/`.
+  or `../papers/residuals/multi-gate-res/tex/`.
 - [`docs/burn/autodiff-semantics.md`](docs/burn/autodiff-semantics.md): Burn
   0.22.1 device, autodiff, gradient and checkpointing rules and traps.
 - [`docs/burn/config-semantics.md`](docs/burn/config-semantics.md): Burn

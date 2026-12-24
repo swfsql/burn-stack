@@ -43,7 +43,7 @@ carry through the carry path of the scheme.
   that the rule is exact at the bottom of the stack. That is true only for a layer that
   outputs its input. It is false for the identity of the test, which is also the
   identity of Standard.
-- The MGR paper (`../papers/multi-gate-res/tex/main.tex`) does not discuss a
+- The MGR paper (`../papers/residuals/multi-gate-res/tex/main.tex`) does not discuss a
   straight-through carry. But it models the carry path of each stream on Highway
   Networks: gain `1 − βᵢ` per stream, where a plain residual has gain `I`. Its gates
   start biased to carry (`b = −3`), and its trained gates are mostly below 0.1.
