@@ -33,11 +33,12 @@
 //! holds no tensors. So a `forward` of one window and a `step` both continue
 //! a sequence where the previous call stopped.
 
+use crate::modules::{ActivationBias, Silu};
 use crate::utils::{div_eps, downcast, upcast};
 use burn::module::Param;
 use burn::nn::{Linear, LinearConfig};
 use burn::prelude::*;
-use burn::tensor::activation::{sigmoid, silu};
+use burn::tensor::activation::sigmoid;
 
 /// Paired routing mode of an H-Net stage (ADR-0014).
 ///
@@ -299,6 +300,10 @@ pub struct MlpPredictorRouter {
     pub fc1: Linear,
     /// Second projection `d_hidden → 1` (`bias = -0.4` at init).
     pub fc2: Linear,
+    /// Optional post-activation bias correction for the hidden SiLU layer
+    /// ([`ActivationBias`]).
+    #[module(skip)]
+    pub activation_bias: Option<ActivationBias>,
 }
 
 impl MlpPredictorRouter {
@@ -311,18 +316,29 @@ impl MlpPredictorRouter {
         fc2.bias = fc2.bias.map(|b| {
             b.map(|t| Tensor::full(t.dims(), -0.4f32, &t.device()).set_require_grad(t.is_require_grad()))
         });
-        Self { fc1, fc2 }
+        Self { fc1, fc2, activation_bias: None }
+    }
+
+    /// Set the post-activation bias correction for the hidden SiLU layer.
+    pub fn with_activation_bias(mut self, activation_bias: Option<ActivationBias>) -> Self {
+        if let Some(bias) = activation_bias {
+            bias.validate();
+        }
+        self.activation_bias = activation_bias;
+        self
     }
 
     fn probs(&self, x_bsd: Tensor<3>) -> Tensor<2> {
         let [batch, sequence, _d_model] = x_bsd.dims();
-        let h = silu(self.fc1.forward(x_bsd));
+        let silu = Silu::new().with_bias(self.activation_bias);
+        let h = silu.forward(self.fc1.forward(x_bsd));
         sigmoid_f32(self.fc2.forward(h).reshape([batch, sequence]))
     }
 
     fn step_prob(&self, x_bd: Tensor<2>) -> Tensor<1> {
         let [batch, _d_model] = x_bd.dims();
-        let h = silu(self.fc1.forward(x_bd));
+        let silu = Silu::new().with_bias(self.activation_bias);
+        let h = silu.forward(self.fc1.forward(x_bd));
         sigmoid_f32(self.fc2.forward(h).reshape([batch]))
     }
 }
@@ -337,6 +353,10 @@ pub struct DeltaMlpRouter {
     pub fc_delta: Linear,
     /// Output projection `d_hidden → 1` (`bias = -0.4` at init).
     pub fc2: Linear,
+    /// Optional post-activation bias correction for the hidden SiLU layer
+    /// ([`ActivationBias`]).
+    #[module(skip)]
+    pub activation_bias: Option<ActivationBias>,
 }
 
 impl DeltaMlpRouter {
@@ -350,7 +370,16 @@ impl DeltaMlpRouter {
         fc2.bias = fc2.bias.map(|b| {
             b.map(|t| Tensor::full(t.dims(), -0.4f32, &t.device()).set_require_grad(t.is_require_grad()))
         });
-        Self { fc_curr, fc_delta, fc2 }
+        Self { fc_curr, fc_delta, fc2, activation_bias: None }
+    }
+
+    /// Set the post-activation bias correction for the hidden SiLU layer.
+    pub fn with_activation_bias(mut self, activation_bias: Option<ActivationBias>) -> Self {
+        if let Some(bias) = activation_bias {
+            bias.validate();
+        }
+        self.activation_bias = activation_bias;
+        self
     }
 
     fn probs(
@@ -367,7 +396,8 @@ impl DeltaMlpRouter {
             _ => Tensor::cat(vec![cached_b1d, x_bsd.clone().narrow(1, 0, sequence - 1)], 1),
         };
         let delta_bsd = x_bsd.clone() - prev_bsd;
-        let h = silu(self.fc_curr.forward(x_bsd) + self.fc_delta.forward(delta_bsd));
+        let silu = Silu::new().with_bias(self.activation_bias);
+        let h = silu.forward(self.fc_curr.forward(x_bsd) + self.fc_delta.forward(delta_bsd));
         let p_bs = sigmoid_f32(self.fc2.forward(h).reshape([batch, sequence]));
         match mode {
             RoutingMode::Start => {
@@ -392,7 +422,8 @@ impl DeltaMlpRouter {
     ) -> Tensor<1> {
         let [batch, _d_model] = x_bd.dims();
         let delta_bd = x_bd.clone() - last_bd.clone();
-        let h = silu(self.fc_curr.forward(x_bd) + self.fc_delta.forward(delta_bd));
+        let silu = Silu::new().with_bias(self.activation_bias);
+        let h = silu.forward(self.fc_curr.forward(x_bd) + self.fc_delta.forward(delta_bd));
         let p_b = sigmoid_f32(self.fc2.forward(h).reshape([batch]));
         match mode {
             RoutingMode::Start => {
@@ -438,6 +469,22 @@ impl Router {
             }
             RouterKind::MlpPredictor => Self::MlpPredictor(MlpPredictorRouter::init(d_model, device)),
             RouterKind::DeltaMlp => Self::DeltaMlp(DeltaMlpRouter::init(d_model, device)),
+        }
+    }
+
+    /// Set the post-activation bias correction on MLP routers
+    /// ([`Router::MlpPredictor`] and [`Router::DeltaMlp`]). Other router kinds
+    /// validate `activation_bias` and leave their behavior unchanged.
+    pub fn with_activation_bias(self, activation_bias: Option<ActivationBias>) -> Self {
+        if let Some(bias) = activation_bias {
+            bias.validate();
+        }
+        match self {
+            Self::MlpPredictor(router) => {
+                Self::MlpPredictor(router.with_activation_bias(activation_bias))
+            }
+            Self::DeltaMlp(router) => Self::DeltaMlp(router.with_activation_bias(activation_bias)),
+            other => other,
         }
     }
 

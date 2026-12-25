@@ -93,10 +93,10 @@ pub mod utils;
 /// types and the three block traits into scope.
 pub mod prelude {
     pub use crate::modules::{
-        BidiBlock, BidiBlockConfig, Block, BlockConfig, CacheTensors, CausalBlock, GatedMlp,
-        GatedMlpConfig,
-        LatentNetwork, Layer, LayerUntied, Layers, LayersBuilder, MultiGateResidualConfig, OutputMerge,
-        OutputMergeConfig, Residuals, ResidualsConfig, RmsNorm, RmsNormConfig, VocabNetwork,
+        ActivationBias, BidiBlock, BidiBlockConfig, Block, BlockConfig, CacheTensors, CausalBlock,
+        GatedMlp, GatedMlpConfig, LatentNetwork, Layer, LayerUntied, Layers, LayersBuilder,
+        MultiGateResidualConfig, OutputMerge, OutputMergeConfig, Residuals, ResidualsConfig,
+        RmsNorm, RmsNormConfig, VocabNetwork,
     };
     pub use crate::utils::{ClassLatent, ClassToken, GradHorizon, InitPolicy, Schedule};
 

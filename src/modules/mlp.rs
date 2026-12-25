@@ -24,7 +24,7 @@
 //! It is point-wise in the sequence, so `forward` and `step` are the same map
 //! at different ranks. This is why the body is rank-generic.
 
-use crate::modules::Silu;
+use crate::modules::{ActivationBias, Silu};
 use crate::modules::split_into;
 use burn::nn::{Linear, LinearConfig};
 use burn::prelude::*;
@@ -44,6 +44,10 @@ pub struct GatedMlpConfig {
     /// Whether `fc1`/`fc2` carry a bias term.
     #[config(default = false)]
     pub has_proj_bias: bool,
+    /// Optional post-activation bias correction for the SiLU gate
+    /// ([`ActivationBias`]).
+    #[config(default = "None")]
+    pub activation_bias: Option<ActivationBias>,
 }
 
 impl GatedMlpConfig {
@@ -76,7 +80,7 @@ impl GatedMlpConfig {
             fc2: LinearConfig::new(hidden, self.d_model)
                 .with_bias(self.has_proj_bias)
                 .init(device),
-            activation: Silu::new(),
+            activation: Silu::new().with_bias(self.activation_bias),
         }
     }
 }

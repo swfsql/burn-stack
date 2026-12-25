@@ -20,7 +20,8 @@
 use burn::config::Config;
 use burn::prelude::*;
 
-/// Custom activations (fp16-stable `silu` / `softplus` / `log_sigmoid`).
+/// Custom activations (`silu`, `relu`, `gelu`, `sigmoid`, `tanh`, `softplus`,
+/// `log_sigmoid`) and post-activation bias correction ([`ActivationBias`]).
 pub mod activation;
 /// Bidirectional blocks: a straight pass and a reversed pass, with their
 /// outputs merged ([`BidiBlock`]).
@@ -61,9 +62,14 @@ pub mod residuals;
 /// Serializable network shapes: a stack without its block ([`NetworkShape`]).
 pub mod shape;
 
+pub use activation::bias::ActivationBias;
+pub use activation::gelu::Gelu;
 pub use activation::log_sigmoid::log_sigmoid;
+pub use activation::relu::Relu;
+pub use activation::sigmoid::Sigmoid;
 pub use activation::silu::Silu;
 pub use activation::softplus::softplus;
+pub use activation::tanh::Tanh;
 pub use misc::gqa::gqa_expand_to_heads;
 pub use misc::prefix_sum::prefix_sum;
 pub use misc::sanity::sanity;

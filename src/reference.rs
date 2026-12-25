@@ -33,7 +33,7 @@
 //! The `test-helpers` feature enables it (the tests of this crate also have
 //! it).
 
-use crate::modules::{Block, BlockConfig, CacheTensors, CausalBlock, Silu, TensorZip};
+use crate::modules::{ActivationBias, Block, BlockConfig, CacheTensors, CausalBlock, Silu, TensorZip};
 use crate::utils::untied::UntiedParam;
 use burn::config::Config;
 use burn::module::Param;
@@ -84,6 +84,9 @@ pub struct RefBlock {
     /// See [`RefBlockConfig::reset_align`].
     #[module(skip)]
     pub reset_align: usize,
+    /// See [`RefBlockConfig::activation_bias`].
+    #[module(skip)]
+    pub activation_bias: Option<ActivationBias>,
 }
 
 impl RefBlock {
@@ -91,7 +94,9 @@ impl RefBlock {
     fn recurrence(&self, x_bd: Tensor<2>, prev_bd: Tensor<2>) -> (Tensor<2>, Tensor<2>) {
         let decay_1d: Tensor<2> = burn::tensor::activation::sigmoid(self.decay_raw.val()).unsqueeze();
         let state_bd = prev_bd * decay_1d + self.in_proj.forward(x_bd.clone());
-        let gate_bd = Silu::new().forward(self.gate_proj.forward(x_bd));
+        let gate_bd = Silu::new()
+            .with_bias(self.activation_bias)
+            .forward(self.gate_proj.forward(x_bd));
         let y_bd = self.out_proj.forward(state_bd.clone() * gate_bd);
         (y_bd, state_bd)
     }
@@ -223,6 +228,10 @@ pub struct RefBlockConfig {
     /// test sets a value above 1 to place its resets as for a real block.
     #[config(default = 1)]
     pub reset_align: usize,
+    /// Optional post-activation bias correction for the SiLU gate
+    /// ([`ActivationBias`]).
+    #[config(default = "None")]
+    pub activation_bias: Option<ActivationBias>,
 }
 
 impl RefBlockConfig {
@@ -230,6 +239,9 @@ impl RefBlockConfig {
     /// parameter. A layer built for several applications tiles each
     /// [`Self::untied`] parameter.
     pub fn init(&self, device: &Device) -> RefBlock {
+        if let Some(bias) = self.activation_bias {
+            bias.validate();
+        }
         let lin = || LinearConfig::new(self.d_model, self.d_model).with_bias(false).init(device);
         RefBlock {
             in_proj: lin(),
@@ -239,6 +251,7 @@ impl RefBlockConfig {
             untied: self.untied.clone(),
             check_padding: self.check_padding,
             reset_align: self.reset_align,
+            activation_bias: self.activation_bias,
         }
     }
 }

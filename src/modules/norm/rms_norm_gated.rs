@@ -12,7 +12,7 @@
 
 use super::rms;
 use crate::utils::{downcast, upcast};
-use crate::modules::Silu;
+use crate::modules::{ActivationBias, Silu};
 use burn::module::{Content, DisplaySettings, ModuleDisplay, Param};
 use burn::nn::Initializer;
 use burn::prelude::*;
@@ -26,15 +26,23 @@ pub struct RmsNormGatedConfig {
     /// Whether to apply normalization before gating. Default: true
     #[config(default = true)]
     pub norm_before_gate: bool,
+    /// Optional post-activation bias correction for the SiLU gate
+    /// ([`ActivationBias`]).
+    #[config(default = "None")]
+    pub activation_bias: Option<ActivationBias>,
 }
 
 impl RmsNormGatedConfig {
     /// Initialize a new [`RmsNormGated`] module.
     pub fn init(&self, device: &Device) -> RmsNormGated {
+        if let Some(bias) = self.activation_bias {
+            bias.validate();
+        }
         let gamma = Initializer::Ones.init([self.d_model], device);
         RmsNormGated {
             gamma,
             norm_before_gate: self.norm_before_gate,
+            activation_bias: self.activation_bias,
         }
     }
 }
@@ -61,6 +69,10 @@ pub struct RmsNormGated {
     pub gamma: Param<Tensor<1>>,
     /// Whether to normalize before applying the gating.
     pub norm_before_gate: bool,
+    /// Optional post-activation bias correction for the SiLU gate
+    /// ([`ActivationBias`]).
+    #[module(skip)]
+    pub activation_bias: Option<ActivationBias>,
 }
 
 impl RmsNormGated {
@@ -71,7 +83,7 @@ impl RmsNormGated {
     /// - input `z`: `[..., any, d_model]`
     /// - output: `[..., any, d_model]`
     pub fn forward<const D: usize>(&self, x: Tensor<D>, z: Tensor<D>) -> Tensor<D> {
-        let silu = Silu::new();
+        let silu = Silu::new().with_bias(self.activation_bias);
         let (x, half) = upcast(x);
         let (z, gamma) = match half {
             Some(_) => (z.cast(FloatDType::F32), self.gamma.val().cast(FloatDType::F32)),

@@ -14,7 +14,7 @@ src/
 │  ├─ shape.rs         NetworkShape, …: the block-free half of a config (ADR-0007)
 │  ├─ cache.rs         CacheTensors (also of a Vec of caches), the hop and the detach derived from it, lift
 │  ├─ hnet/            H-Net. mod.rs header = the math. One file for each part
-│  ├─ activation/      silu, softplus, log_sigmoid
+│  ├─ activation/      bias (ActivationBias), silu, relu, gelu, sigmoid, tanh, softplus, log_sigmoid
 │  ├─ norm/            rms_norm, rms_norm_gated, rms_score
 │  ├─ loss/            bce, cross_entropy, mse, l2warp
 │  └─ misc/            gqa, segsum, split, sanity, prefix_sum

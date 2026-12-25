@@ -25,7 +25,7 @@ use crate::modules::hnet::{
     RoutingMode,
 };
 use crate::modules::network::padded_vocab;
-use crate::modules::{BlockConfig, Layers, NetworkShape, RmsNormConfig};
+use crate::modules::{ActivationBias, BlockConfig, Layers, NetworkShape, RmsNormConfig};
 use crate::utils::InitPolicy;
 use crate::utils::class::init_class_emb;
 use burn::module::Param;
@@ -68,6 +68,10 @@ pub struct HNetStageShape {
     /// `forward_main` ([`ChunkCap`]).
     #[config(default = "None")]
     pub chunk_cap: Option<ChunkCap>,
+    /// Optional post-activation bias correction for MLP routers
+    /// ([`RouterKind::MlpPredictor`] and [`RouterKind::DeltaMlp`]).
+    #[config(default = "None")]
+    pub router_activation_bias: Option<ActivationBias>,
 }
 
 impl HNetStageShape {
@@ -220,7 +224,8 @@ impl HNetShape {
                     down_proj,
                     encoder: init_stack(&shape.encoder, block, depth, &format!("encoder {s}"), device),
                     encoder_norm: RmsNormConfig::new(d).init(device),
-                    router: Router::init(shape.router_kind, d, device),
+                    router: Router::init(shape.router_kind, d, device)
+                        .with_activation_bias(shape.router_activation_bias),
                     routing_mode: shape.routing_mode,
                     force_last: shape.force_last,
                     downsample_grad: shape.downsample_grad,
