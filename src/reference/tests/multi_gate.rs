@@ -125,7 +125,7 @@ fn layers_multi_gate_streams_are_distinct() {
     let mut streams = x.clone().unsqueeze_dim::<4>(2);
     let mut h = x.clone();
     for mgr in &mg.layers {
-        let (out, _) = layer.forward(h, layer.block.zero_cache(batch, &device), (), None);
+        let (out, _) = layer.forward(h, layer.block.fresh_cache(batch, &device), (), None);
         (h, streams) = match streams.dims()[2] < n_stream {
             true => mgr.accumulate(out, streams),
             false => mgr.forward(out, streams),
@@ -139,7 +139,7 @@ fn layers_multi_gate_streams_are_distinct() {
     // streams stay identical, so the stack is one lerped stream.
     let mut h = x;
     for mgr in &mg.layers {
-        let (out, _) = layer.forward(h.clone(), layer.block.zero_cache(batch, &device), (), None);
+        let (out, _) = layer.forward(h.clone(), layer.block.fresh_cache(batch, &device), (), None);
         let copies = h.unsqueeze_dim::<4>(2).expand([batch, sequence, n_stream, D_MODEL]);
         let (new_h, new_streams) = mgr.forward(out, copies);
         let first = new_streams.clone().narrow(2, 0, 1);

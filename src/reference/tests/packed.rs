@@ -74,7 +74,7 @@ fn segment_of(tensor: Tensor<3>, b: usize, start: usize, end: usize) -> Tensor<3
 }
 
 /// A layer over packed rows gives each segment the outputs that the segment
-/// gives alone from a zero cache. The last segment of a row gives the cache.
+/// gives alone from a fresh cache. The last segment of a row gives the cache.
 #[test]
 fn layer_forward_packed_equals_each_segment_alone() {
     let device = test_device();
@@ -88,11 +88,11 @@ fn layer_forward_packed_equals_each_segment_alone() {
     let (packed, starts, width) = packed_layout(&layer.block, 0, &device);
     let x = randn3(2, width, &device);
 
-    let zero_rows = || layer.block.zero_cache(2, &device);
+    let zero_rows = || layer.block.fresh_cache(2, &device);
     let (y, cache) = layer.forward_packed(x.clone(), zero_rows(), zero_rows(), (), &packed);
 
     for (b, start, end) in packed_segments(&starts, width) {
-        let zero = layer.block.zero_cache(1, &device);
+        let zero = layer.block.fresh_cache(1, &device);
         let (alone, alone_cache) = layer.forward(segment_of(x.clone(), b, start, end), zero, (), None);
         assert!(max_abs_diff(segment_of(y.clone(), b, start, end), alone) < dtype_tol(TOL));
         if end == width {

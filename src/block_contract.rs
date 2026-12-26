@@ -107,7 +107,7 @@ pub fn forward_equals_step_unrolled<C: BlockConfig>(
         let block = config.init_block(&device).map(&mut Jitter);
         let x_bsd = randn(BATCH, SEQUENCE, config.d_model(), &device);
 
-        let zero = || block.zero_cache(BATCH, &device);
+        let zero = || block.fresh_cache(BATCH, &device);
 
         let (y_fwd, cache_fwd) = block.block_forward(x_bsd.clone(), zero(), options, None);
         let (y_step, cache_step) = step_unrolled(&block, x_bsd, zero());
@@ -140,7 +140,7 @@ pub fn forward_splits_into_windows_through_the_cache<C: BlockConfig>(
         let block = config.init_block(&device).map(&mut Jitter);
         let x_bsd = randn(BATCH, SEQUENCE, config.d_model(), &device);
 
-        let zero = || block.zero_cache(BATCH, &device);
+        let zero = || block.fresh_cache(BATCH, &device);
 
         let (y_all, cache_all) = block.block_forward(x_bsd.clone(), zero(), options.clone(), None);
         let first_bsd = x_bsd.clone().narrow(1, 0, SPLIT);
@@ -157,7 +157,7 @@ pub fn forward_splits_into_windows_through_the_cache<C: BlockConfig>(
 
 /// In a right-padded batch, each row gives what it gives alone: the outputs
 /// at its real tokens, and its row of the final cache. The batch runs two
-/// times, from a warm cache and from the zero cache. Each row alone starts
+/// times, from a warm cache and from the fresh cache. Each row alone starts
 /// from its row of the same cache as the batch. In both runs, the final cache
 /// of an empty row (a row with no real token) is its row of the incoming
 /// cache. Noise first moves each float parameter away from its initial value.
@@ -180,7 +180,7 @@ pub fn padded_rows_equal_each_row_alone<C: BlockConfig>(
         let lens = [SEQUENCE, SPLIT, 0];
         let batch = lens.len();
         let x_bsd = randn(batch, SEQUENCE, d_model, &device);
-        let zero = block.zero_cache(batch, &device);
+        let zero = block.fresh_cache(batch, &device);
         let (_, warm) = block.block_forward(randn(batch, WARM, d_model, &device), zero.clone(), options.clone(), None);
         let lens_i64: Vec<i64> = lens.iter().map(|&len| len as i64).collect();
         let lens_bs = Tensor::<1, Int>::from_ints(lens_i64.as_slice(), &device)
@@ -191,7 +191,7 @@ pub fn padded_rows_equal_each_row_alone<C: BlockConfig>(
             .expand([batch, SEQUENCE])
             .greater_equal(lens_bs);
 
-        for (label, incoming) in [("from a warm cache", warm), ("from the zero cache", zero)] {
+        for (label, incoming) in [("from a warm cache", warm), ("from the fresh cache", zero)] {
             let (y_bsd, cache) = block.block_forward(x_bsd.clone(), incoming.clone(), options.clone(), Some(pad_bs.clone()));
             for (b, &len) in lens.iter().enumerate() {
                 let incoming_b = cache_row(incoming.clone(), b);
@@ -220,7 +220,7 @@ pub fn padded_rows_equal_each_row_alone<C: BlockConfig>(
 ///
 /// The origin and the incoming cache are two different warm caches: the
 /// caches of two forwards over random tokens. So a block that starts a
-/// segment from the zero cache or from the incoming cache fails. Noise first
+/// segment from the fresh cache or from the incoming cache fails. Noise first
 /// moves each float parameter away from its initial value.
 ///
 /// The rows hold 4 units of positions. A unit is the smallest multiple of
@@ -251,7 +251,7 @@ pub fn packed_segments_equal_each_segment_alone<C: BlockConfig>(
         let reset_bs = Packed::from_starts(&starts, align, 0, sequence, &device).reset_bs;
         let x_bsd = randn(starts.len(), sequence, d_model, &device);
         let warm_cache = || {
-            let zero = block.zero_cache(starts.len(), &device);
+            let zero = block.fresh_cache(starts.len(), &device);
             let tokens_bsd = randn(starts.len(), WARM, d_model, &device);
             block.block_forward(tokens_bsd, zero, options.clone(), None).1
         };
@@ -309,7 +309,7 @@ pub fn record_round_trip_keeps_the_block<C: BlockConfig>(
         let tol = dtype_tol(f32_tol);
         let block = config.init_block(&device).map(&mut Jitter);
         let x_bsd = randn(BATCH, SEQUENCE, config.d_model(), &device);
-        let zero_of = |block: &C::Block| block.zero_cache(BATCH, &device);
+        let zero_of = |block: &C::Block| block.fresh_cache(BATCH, &device);
         let (want, _) = block.block_forward(x_bsd.clone(), zero_of(&block), options.clone(), None);
         let loaded = through_the_record(config, block, &device);
         let (got, _) = loaded.block_forward(x_bsd, zero_of(&loaded), options, None);
@@ -340,7 +340,7 @@ pub fn record_round_trip_keeps_the_block_in_the_step<C: BlockConfig>(
         let tol = dtype_tol(f32_tol);
         let block = config.init_block(&device).map(&mut Jitter);
         let x_bsd = randn(BATCH, SEQUENCE, config.d_model(), &device);
-        let zero_of = |block: &C::Block| block.zero_cache(BATCH, &device);
+        let zero_of = |block: &C::Block| block.fresh_cache(BATCH, &device);
         let (want, _) = step_unrolled(&block, x_bsd.clone(), zero_of(&block));
         let loaded = through_the_record(config, block, &device);
         let (got, _) = step_unrolled(&loaded, x_bsd, zero_of(&loaded));
@@ -399,7 +399,7 @@ pub fn json_round_trip_keeps_the_config<C: BlockConfig>(
 
         let block = config.init_block(&device).map(&mut Jitter);
         let x_bsd = randn(BATCH, SEQUENCE, config.d_model(), &device);
-        let zero_of = |block: &C::Block| block.zero_cache(BATCH, &device);
+        let zero_of = |block: &C::Block| block.fresh_cache(BATCH, &device);
         let (want, _) = block.block_forward(x_bsd.clone(), zero_of(&block), options.clone(), None);
         let loaded = parsed_block(&parsed, block, &device);
         let (got, _) = loaded.block_forward(x_bsd, zero_of(&loaded), options, None);
@@ -434,7 +434,7 @@ pub fn json_round_trip_keeps_the_config_in_the_step<C: BlockConfig>(
 
         let block = config.init_block(&device).map(&mut Jitter);
         let x_bsd = randn(BATCH, SEQUENCE, config.d_model(), &device);
-        let zero_of = |block: &C::Block| block.zero_cache(BATCH, &device);
+        let zero_of = |block: &C::Block| block.fresh_cache(BATCH, &device);
         let (want, _) = step_unrolled(&block, x_bsd.clone(), zero_of(&block));
         let loaded = parsed_block(&parsed, block, &device);
         let (got, _) = step_unrolled(&loaded, x_bsd, zero_of(&loaded));
@@ -494,7 +494,7 @@ pub fn cache_traversal_moves_every_field<C: BlockConfig>(
         let tol = dtype_tol(f32_tol);
         let d_model = config.d_model();
         let block = config.init_block(&device).map(&mut Jitter);
-        let zero = block.zero_cache(BATCH, &device);
+        let zero = block.fresh_cache(BATCH, &device);
         let one_token = || randn(BATCH, 1, d_model, &device);
         let (_, first) = block.block_forward(one_token(), zero, options.clone(), None);
         let (_, second) = block.block_forward(one_token(), first.clone(), options.clone(), None);
@@ -542,7 +542,7 @@ pub fn cache_traversal_moves_every_field_in_the_step<C: BlockConfig>(
         let tol = dtype_tol(f32_tol);
         let d_model = config.d_model();
         let block = config.init_block(&device).map(&mut Jitter);
-        let zero = block.zero_cache(BATCH, &device);
+        let zero = block.fresh_cache(BATCH, &device);
         let one_token = || randn(BATCH, 1, d_model, &device);
         let (_, first) = step_unrolled(&block, one_token(), zero);
         let (_, second) = step_unrolled(&block, one_token(), first.clone());
@@ -986,14 +986,14 @@ pub(crate) fn cache_row<T: CacheTensors>(cache: T, b: usize) -> T {
     cache.clone().zip_tensors(cache, &mut Row(b))
 }
 
-/// [`Layers::step`] unrolled over each token of `x_bsd`, from the zero caches
+/// [`Layers::step`] unrolled over each token of `x_bsd`, from the fresh caches
 /// and with no class cursors: the outputs `[batch, sequence, d_model]` and the
 /// last caches.
 fn layers_step_unrolled<M: CausalBlock>(layers: &Layers<M>, x_bsd: Tensor<3>) -> (Tensor<3>, Vec<M::Cache>)
 where
     M::Options: Clone,
 {
-    let zero = layers.zero_caches(x_bsd.dims()[0], &x_bsd.device());
+    let zero = layers.fresh_caches(x_bsd.dims()[0], &x_bsd.device());
     unrolled(x_bsd, zero, |x_bd, caches| layers.step(x_bd, Some(caches), None))
 }
 

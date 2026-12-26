@@ -141,12 +141,12 @@ where
         (self.merge.forward(y_straight_bsd, y_reversed_bsd), BidiCache { straight, reversed })
     }
 
-    /// One zero cache for each pass, also under `shared_block`. So each pass
+    /// One fresh cache for each pass, also under `shared_block`. So each pass
     /// has its own buffers.
-    fn zero_cache(&self, batch: usize, device: &Device) -> Self::Cache {
+    fn fresh_cache(&self, batch: usize, device: &Device) -> Self::Cache {
         BidiCache {
-            straight: self.straight.zero_cache(batch, device),
-            reversed: self.reversed_block().zero_cache(batch, device),
+            straight: self.straight.fresh_cache(batch, device),
+            reversed: self.reversed_block().fresh_cache(batch, device),
         }
     }
 

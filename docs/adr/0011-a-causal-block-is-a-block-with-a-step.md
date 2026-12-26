@@ -1,6 +1,6 @@
 # A causal block is a block with a step
 
-`Block` holds the forward of a block: `block_forward`, `zero_cache` and
+`Block` holds the forward of a block: `block_forward`, `fresh_cache` and
 `untied_params`. `CausalBlock: Block` holds the step and the packed rows:
 `block_step`, `block_forward_packed` and `reset_align`. A block whose output at
 a position reads a later position cannot step. An example is a bidirectional

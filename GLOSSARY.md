@@ -58,6 +58,13 @@ _Avoid_: variant, version, generation, mixer
 A crate that gives one or more families to burn-stack. burn-mamba is one.
 _Avoid_: sibling, consumer (for a crate that gives families)
 
+**Softmax attention**:
+A family whose block mixes the positions of a sequence by a softmax over
+query-key scores. Linear attention and sparse attention are other families.
+At each position, it reads a set of positions all at once, with no order among
+them. So it has no direction (it is omni-directional), whatever its mask.
+_Avoid_: attention (alone), MHA, transformer block
+
 **Causal block**:
 A block whose output at a position reads only that position and the positions
 before it. It has a step.
@@ -109,8 +116,15 @@ A layer stack with an input map in front and an output map behind. A vocab
 network maps token ids. A latent network maps vectors.
 
 **Cache**:
-Everything that a block keeps for one row from one call to the next.
-_Avoid_: KV cache, memory
+Everything that a block keeps for one row from one call to the next. The KV
+cache of a softmax attention block is one part of its cache.
+_Avoid_: memory
+
+**Fresh cache**:
+The cache of a block at the start of a sequence. It holds nothing that a call
+accumulated. It can hold fixed values, for example the rotary table of a softmax
+attention block.
+_Avoid_: zero cache
 
 **Cache traversal**:
 The pairwise visit of the tensors of two caches of the same structure, for one
@@ -238,7 +252,7 @@ _Avoid_: restart
 
 **Origin**:
 The cache that each segment of a packed call starts from. A container gives the
-zero cache when the caller gives none.
+fresh cache when the caller gives none.
 _Avoid_: initial cache
 
 **Reset alignment**:

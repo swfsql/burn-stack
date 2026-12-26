@@ -5,7 +5,7 @@
 //! sequence of a packed row is a **segment**, and it starts at a **reset**.
 //! There, every block starts again from its **origin**: the cache that each
 //! segment starts from (see [`CausalBlock::block_forward_packed`]).
-//! A container gives the zero cache when the caller gives no origin. So each
+//! A container gives the fresh cache when the caller gives no origin. So each
 //! segment gives the outputs that it gives alone from the origin.
 //!
 //! The class latents of a stack (all `Start`) open every segment, not only

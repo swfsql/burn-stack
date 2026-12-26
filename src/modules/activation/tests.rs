@@ -238,7 +238,7 @@ fn hnet_mlp_routers_activation_bias_parity() {
     ] {
         let base = Router::init(kind, d_model, &device);
         let record = base.clone().into_record();
-        let cache = base.zero_cache(batch, d_model, &device);
+        let cache = base.fresh_cache(batch, d_model, &device);
         let base_probs = base.probs(x.clone(), &cache, mode);
 
         for bias in [ActivationBias::fixed_silu(), ActivationBias::Adaptive] {
@@ -251,7 +251,7 @@ fn hnet_mlp_routers_activation_bias_parity() {
                 "{kind:?} bias {bias:?} must change router probabilities"
             );
 
-            let mut step_cache = router.zero_cache(batch, d_model, &device);
+            let mut step_cache = router.fresh_cache(batch, d_model, &device);
             for t in 0..seq {
                 let x_t: Tensor<2> = x.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
                 let p_t = router.step_prob(x_t.clone(), &step_cache, mode);
@@ -282,7 +282,7 @@ fn ref_block_activation_bias_parity_and_config() {
     let x = Tensor::<3>::random([batch, seq, d_model], Distribution::Normal(0.0, 1.0), &device);
     let base = RefBlockConfig::new(d_model).init(&device);
     let record = base.clone().into_record();
-    let (base_out, _) = base.block_forward(x.clone(), base.zero_cache(batch, &device), (), None);
+    let (base_out, _) = base.block_forward(x.clone(), base.fresh_cache(batch, &device), (), None);
 
     for bias in [ActivationBias::fixed_silu(), ActivationBias::Adaptive] {
         let cfg = RefBlockConfig::new(d_model).with_activation_bias(Some(bias));
@@ -292,13 +292,13 @@ fn ref_block_activation_bias_parity_and_config() {
 
         let block = reloaded.init(&device).load_record(record.clone());
         let (full, full_cache) =
-            block.block_forward(x.clone(), block.zero_cache(batch, &device), (), None);
+            block.block_forward(x.clone(), block.fresh_cache(batch, &device), (), None);
         assert!(
             max_abs_diff(full.clone(), base_out.clone()) > 1e-4,
             "bias {bias:?} must change RefBlock output"
         );
 
-        let mut cache = block.zero_cache(batch, &device);
+        let mut cache = block.fresh_cache(batch, &device);
         for t in 0..seq {
             let x_t: Tensor<2> = x.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
             let (y_t, next) = block.block_step(x_t, cache);
