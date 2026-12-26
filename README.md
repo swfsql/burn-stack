@@ -49,6 +49,7 @@ impl Block for MyBlock {
         -> (Tensor<3>, MyCache) { … }  // parallel: training + prefill
     fn fresh_cache(&self, batch: usize, device: &Device) -> MyCache { … }
     fn untied_params(&self) -> Vec<UntiedParam> { … } // empty ⇒ all tied
+    // Optional: `takes_grad_horizon` (default `true`).
 }
 
 impl CausalBlock for MyBlock {
@@ -83,6 +84,9 @@ a dependency on a real family.
   that row run alone.
 - `prime()` is `step()` without a user token. It emits the class markers that
   wait for the next token.
+- A block that does not support a gradient horizon returns `false` from
+  `takes_grad_horizon`. A stack over it then panics when its `grad_horizon` is
+  `Some`, at the build and in each call that runs the layers.
 
 The `block_contract` module (feature `test-helpers`) has one test function for
 each block contract. A contract on `Block` applies to every block, and a

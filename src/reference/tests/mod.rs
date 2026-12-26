@@ -14,6 +14,8 @@
 //! - `grad_horizon.rs`: gradient reachability across a `grad_horizon` cut,
 //!   and the gradients of a cut stack against one window and against the
 //!   step. It also holds a probe of the memory that a cut saves,
+//! - `horizon_refusal.rs`: a block that takes no gradient horizon, bare and
+//!   inside a bidirectional block,
 //! - `cache.rs`: the detach and the cache traversal of the caches of a layer
 //!   stack,
 //! - `multi_gate.rs`: Multi-Gate Residuals in `Layers` and in a bidirectional
@@ -52,6 +54,7 @@ mod cache;
 mod class;
 mod forward_only;
 mod grad_horizon;
+mod horizon_refusal;
 mod layers;
 #[cfg(feature = "optim")]
 mod muon;

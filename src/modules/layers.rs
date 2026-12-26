@@ -142,12 +142,33 @@ pub struct Layers<M: Module> {
     /// [`ClassToken`]: crate::utils::ClassToken
     /// [`ClassLatent`]: crate::utils::ClassLatent
     ///
-    /// A horizon that tracks every layer behaves exactly like `None`. So does
-    /// any horizon off the autodiff backend. [`Self::forward`], [`Self::step`]
-    /// and [`Self::prime`] all obey it, so a cut stack decodes under the same
-    /// truncation that it trains under.
+    /// **A block can refuse a horizon.** Its [`Block::takes_grad_horizon`]
+    /// returns `false`. A stack with such a block takes only `None`. Any
+    /// `Some` panics on every device: in [`LayersBuilder::init`], and in each
+    /// call that runs the layers when a caller sets the horizon after the
+    /// build.
+    ///
+    /// When each block takes a horizon, a horizon that tracks every layer
+    /// behaves exactly like `None`. So does any horizon off the autodiff
+    /// backend. [`Self::forward`], [`Self::step`] and [`Self::prime`] all obey
+    /// it, so a cut stack decodes under the same truncation that it trains
+    /// under.
     #[module(skip)]
     pub grad_horizon: Option<GradHorizon>,
+}
+
+impl<M: Block> Layers<M> {
+    /// Panic when [`Self::grad_horizon`] is `Some` and a block of the stack
+    /// does not take one ([`Block::takes_grad_horizon`]). The device does not
+    /// matter. The build and [`Self::grad_tracked`] share this check, because
+    /// a caller can set the horizon after the build.
+    fn assert_blocks_take_grad_horizon(&self) {
+        assert!(
+            self.grad_horizon.is_none() || self.real_layers.iter().all(|layer| layer.block.takes_grad_horizon()),
+            "grad_horizon is `Some`, but `takes_grad_horizon` of a block of the stack returns `false`. \
+             Such a block does not support a gradient horizon. Set grad_horizon to `None`.",
+        );
+    }
 }
 
 impl<M: Block> Layers<M>
@@ -247,6 +268,9 @@ where
     ///
     /// The panics below limit where an untracked span can be.
     ///
+    /// Panics on every device when the horizon is `Some` and a block does not
+    /// take one ([`Self::assert_blocks_take_grad_horizon`]).
+    ///
     /// Returns `None` off the autodiff backend. A cut there would buy nothing:
     /// `Tensor::inner` and [`lift`](crate::modules::lift) do nothing off it. A
     /// horizon left set in a config thus falls through to the untouched path
@@ -258,6 +282,8 @@ where
     /// [`Self::grad_horizon`]). The residual scheme checks its own cases
     /// (`Residuals::assert_horizon_keeps_gradients`).
     fn grad_tracked(&self, n: usize) -> Option<Vec<bool>> {
+        // Before the early return, so that the condition is that of the build.
+        self.assert_blocks_take_grad_horizon();
         if !self.stack_device().is_autodiff() {
             return None;
         }
@@ -993,6 +1019,9 @@ impl<C: BlockConfig> LayersBuilder<C> {
     }
 
     /// Allocate and initialise the stack on `device`.
+    ///
+    /// Panics when [`Self::grad_horizon`] is `Some` and a block of the stack
+    /// does not take one ([`Block::takes_grad_horizon`]).
     pub fn init(&self, device: &Device) -> Layers<C::Block> {
         let d_model = self.block.d_model();
         let n_virtual = self
@@ -1016,7 +1045,7 @@ impl<C: BlockConfig> LayersBuilder<C> {
                 )
             })
             .collect();
-        Layers {
+        let layers = Layers {
             n_real_layers: self.n_real_layers,
             n_virtual_layers: self.n_virtual_layers.clone(),
             real_layers,
@@ -1028,6 +1057,8 @@ impl<C: BlockConfig> LayersBuilder<C> {
             class_latents_emb: init_class_emb(self.class_latents.len(), d_model, device),
             class_latents: self.class_latents.clone(),
             grad_horizon: self.grad_horizon.clone(),
-        }
+        };
+        layers.assert_blocks_take_grad_horizon();
+        layers
     }
 }

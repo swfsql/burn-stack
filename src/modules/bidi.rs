@@ -157,6 +157,12 @@ where
         let reversed = self.reversed.iter().flat_map(Block::untied_params);
         self.straight.untied_params().into_iter().chain(reversed).collect()
     }
+
+    /// `true` only when the straight block and the reversed block both take a
+    /// gradient horizon. Under `shared_block`, the answer of the one block.
+    fn takes_grad_horizon(&self) -> bool {
+        self.straight.takes_grad_horizon() && self.reversed.iter().all(Block::takes_grad_horizon)
+    }
 }
 
 /// Config for [`BidiBlock`].

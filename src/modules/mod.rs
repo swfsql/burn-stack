@@ -160,6 +160,30 @@ pub trait Block: Module + burn::module::ModuleDisplay {
     /// application, and the containers also size the fresh cache from that
     /// view. See [`crate::utils::untied`].
     fn untied_params(&self) -> Vec<crate::utils::UntiedParam>;
+
+    /// Whether this block supports a gradient horizon
+    /// ([`Layers::grad_horizon`](crate::modules::Layers::grad_horizon)). The
+    /// default is `true`.
+    ///
+    /// `false` means that a layer stack must not cut at this block: a cut
+    /// could give wrong gradients with no error. So a stack with such a block
+    /// panics when its horizon is `Some`, on every device. A horizon that
+    /// tracks every layer panics too. These calls panic:
+    ///
+    /// - [`LayersBuilder::init`](crate::modules::LayersBuilder::init), when the
+    ///   builder has a horizon,
+    /// - [`Layers::forward`](crate::modules::Layers::forward),
+    ///   [`Layers::forward_packed`](crate::modules::Layers::forward_packed),
+    ///   [`Layers::step`](crate::modules::Layers::step) and
+    ///   [`Layers::prime`](crate::modules::Layers::prime), when the caller sets
+    ///   the horizon after the build. A `prime` that runs no class latent does
+    ///   not panic.
+    ///
+    /// A block that wraps other blocks gives `true` only when each inner block
+    /// gives `true`.
+    fn takes_grad_horizon(&self) -> bool {
+        true
+    }
 }
 
 /// A causal block: a [`Block`] whose output at a position reads only that

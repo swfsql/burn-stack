@@ -688,6 +688,9 @@ fn untied_stack<C: BlockConfig + Clone>(config: &C, device: &Device) -> Option<L
 /// the block that `valid` does not move, for example in a `#[module(skip)]`
 /// field, changes the outputs or the caches.
 ///
+/// It returns early when the block takes no gradient horizon: the
+/// [`Block::takes_grad_horizon`] of the block of the config is `false`.
+///
 /// The containers rely on this to run an untracked span with no graph.
 /// [`cut_keeps_the_outputs_and_the_caches_in_the_step`] checks the step of a
 /// causal block.
@@ -701,6 +704,9 @@ pub fn cut_keeps_the_outputs_and_the_caches<C: BlockConfig + Clone>(
     run_contract("cut_keeps_the_outputs_and_the_caches", || {
         let device = test_device().autodiff();
         let tol = dtype_tol(f32_tol);
+        if !config.init_block(&device).takes_grad_horizon() {
+            return;
+        }
         let (no_cut, cut) = cut_stacks(config, &device);
         let x_bsd = randn(BATCH, SEQUENCE, config.d_model(), &device);
 
@@ -718,6 +724,9 @@ pub fn cut_keeps_the_outputs_and_the_caches<C: BlockConfig + Clone>(
 /// test device. At each step, the cache of layer 0 goes through the backend
 /// hop. The options are not used.
 ///
+/// It returns early when the block takes no gradient horizon: the
+/// [`Block::takes_grad_horizon`] of the block of the config is `false`.
+///
 /// The containers rely on this to decode under the cut that they train
 /// under.
 pub fn cut_keeps_the_outputs_and_the_caches_in_the_step<C: BlockConfig + Clone>(
@@ -732,6 +741,9 @@ pub fn cut_keeps_the_outputs_and_the_caches_in_the_step<C: BlockConfig + Clone>(
     run_contract("cut_keeps_the_outputs_and_the_caches_in_the_step", || {
         let device = test_device().autodiff();
         let tol = dtype_tol(f32_tol);
+        if !config.init_block(&device).takes_grad_horizon() {
+            return;
+        }
         let (no_cut, cut) = cut_stacks(config, &device);
         let x_bsd = randn(BATCH, SEQUENCE, config.d_model(), &device);
 

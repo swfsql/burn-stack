@@ -133,6 +133,9 @@ struct BrokenBlock {
     /// `false`: the block takes no packed rows. This breaks no contract.
     #[module(skip)]
     takes_packed_rows: bool,
+    /// `false`: the block takes no gradient horizon. This breaks no contract.
+    #[module(skip)]
+    takes_grad_horizon: bool,
     /// The constant of [`Breach::Record`], `0` for each other breach.
     #[module(skip)]
     offset: f32,
@@ -186,6 +189,10 @@ impl Block for BrokenBlock {
     fn untied_params(&self) -> Vec<crate::utils::UntiedParam> {
         self.inner.untied_params()
     }
+
+    fn takes_grad_horizon(&self) -> bool {
+        self.takes_grad_horizon
+    }
 }
 
 impl CausalBlock for BrokenBlock {
@@ -230,6 +237,8 @@ struct BrokenBlockConfig {
     breach: Option<Breach>,
     #[config(default = true)]
     takes_packed_rows: bool,
+    #[config(default = true)]
+    takes_grad_horizon: bool,
 }
 
 /// The count of the blocks of [`Breach::Record`] so far. Each one adds its
@@ -252,6 +261,7 @@ impl BlockConfig for BrokenBlockConfig {
             inner: self.inner.init_block(device),
             breach: self.breach,
             takes_packed_rows: self.takes_packed_rows,
+            takes_grad_horizon: self.takes_grad_horizon,
             offset,
         }
     }
@@ -536,6 +546,28 @@ fn ref_block_keeps_cut_keeps_the_outputs_and_the_caches_in_the_step() {
 )]
 fn a_block_that_differs_on_the_inner_backend_breaks_cut_keeps_the_outputs_and_the_caches_in_the_step() {
     cut_keeps_the_outputs_and_the_caches_in_the_step(&broken(Some(Breach::InnerBackend)), (), TOL);
+}
+
+/// A block that takes no gradient horizon, with the breach of the cut
+/// contracts. So a cut contract that does not return early panics.
+fn broken_without_a_horizon() -> BrokenBlockConfig {
+    let config = broken(Some(Breach::InnerBackend)).with_takes_grad_horizon(false);
+    assert!(!config.init_block(&test_device()).takes_grad_horizon());
+    config
+}
+
+/// The block takes no gradient horizon. The contract does not apply, and
+/// returns before it builds the stacks.
+#[test]
+fn cut_keeps_the_outputs_and_the_caches_skips_a_block_that_takes_no_horizon() {
+    cut_keeps_the_outputs_and_the_caches(&broken_without_a_horizon(), (), TOL);
+}
+
+/// The block takes no gradient horizon. The contract does not apply, and
+/// returns before it builds the stacks.
+#[test]
+fn cut_keeps_the_outputs_and_the_caches_in_the_step_skips_a_block_that_takes_no_horizon() {
+    cut_keeps_the_outputs_and_the_caches_in_the_step(&broken_without_a_horizon(), (), TOL);
 }
 
 // ---------------------------------------------------------------------------
