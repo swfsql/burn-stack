@@ -3006,6 +3006,11 @@ fn a_mixed_hnet_forward_equals_step_unrolled() {
         let net = mixed_stacks_net(routing_mode, &device);
         let x = randn([3, 12, MIXED_WIDTHS[0]], &device);
         let (y_fwd, c_fwd, routing) = net.forward(x.clone(), None, MIXED_OPTIONS, None);
+        if routing_mode == RoutingMode::End {
+            // Position 0 is never kept on a fresh row under cosine End mode.
+            let pos0 = bools(routing[0].kept_bs.clone().narrow(1, 0, 1));
+            assert!(pos0.iter().all(|b| !b), "End: position 0 must not be forced");
+        }
         for mode in [StepMode::Masked, StepMode::Gathered] {
             let (y_step, c_step, kept) = step_unrolled(&net, x.clone(), None, mode);
             let tag = format!("{routing_mode:?}, {mode:?}");
@@ -3137,13 +3142,7 @@ fn muon_plan_of_scopes_each_real_layer_of_each_stack() {
     let (stage_blocks, main_blocks) = mixed_blocks();
     let net = mixed_stacks_net(RoutingMode::Start, &device);
     let report = hnet_shape.muon_plan_of(&stage_blocks, &main_blocks).describe(&net);
-    let line = |path: &str| {
-        report
-            .lines()
-            .find(|l| l.contains(path))
-            .unwrap_or_else(|| panic!("no line for {path} in\n{report}"))
-            .to_string()
-    };
+    let line = |path: &str| report_line(&report, path);
     let mut stacks: Vec<(String, &str, usize)> = Vec::new();
     for (s, (d, (encoder, decoder))) in MIXED_WIDTHS.into_iter().zip(STAGE_LAYOUTS).enumerate() {
         stacks.push((format!("stages.{s}.encoder."), encoder, d));
@@ -3178,12 +3177,18 @@ fn muon_plan_of_scopes_each_real_layer_of_each_stack() {
     let vocab_report = vocab_shape.muon_plan_of(&stage_blocks, &main_blocks).describe(&vocab);
     let vocab_on_muon = vocab_report.lines().filter(|l| l.contains("muon[")).count();
     assert_eq!(vocab_on_muon, 3 * n_real_layers, "the vocab plan:\n{vocab_report}");
-    let right_gate = "hnet.main.layers.real_layers.2.block.Right.gate_proj.weight";
-    let right_gate_line = vocab_report
+    let right_gate = report_line(&vocab_report, "hnet.main.layers.real_layers.2.block.Right.gate_proj.weight");
+    assert!(right_gate.ends_with(&format!("muon[all:{MIXED_MAIN_WIDTH}]×1")), "{right_gate}");
+}
+
+/// The first line of a [`MuonPlan::describe`](crate::optim::MuonPlan::describe)
+/// report that holds `path`. Panics if no line holds it.
+#[cfg(feature = "optim")]
+fn report_line<'a>(report: &'a str, path: &str) -> &'a str {
+    report
         .lines()
-        .find(|l| l.contains(right_gate))
-        .unwrap_or_else(|| panic!("no line for {right_gate} in\n{vocab_report}"));
-    assert!(right_gate_line.ends_with(&format!("muon[all:{MIXED_MAIN_WIDTH}]×1")), "{right_gate_line}");
+        .find(|l| l.contains(path))
+        .unwrap_or_else(|| panic!("no line for {path} in\n{report}"))
 }
 
 /// The panic message of `f`. Panics if `f` does not panic.

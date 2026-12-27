@@ -63,14 +63,14 @@
 //! `HNet<E, M>`: every encoder and decoder is a [`Layers<E>`], and the main
 //! stack is a [`Layers<M>`]. The reference uses Mamba-2 outside (it handles
 //! the fine-grained positions well) and attention inside. Each layer stack
-//! has its own [`BlockConfig`] (so its own width) and its own
+//! has its own block configs (so its own width) and its own
 //! [`NetworkShape`] (virtual layers, MLP, residuals, …). See [`HNetShape`].
 //!
-//! An `HNet<EitherBlock<A, B>, EitherBlock<A, B>>` holds both block families
-//! in each stack ([`EitherBlock`], ADR-0016).
-//! [`HNetShape::init_of`] takes one list of block configs for each stack. A
-//! [`HNetStageBlocks`] holds the lists of the encoder and the decoder of a
-//! stage. So each real layer of a stack can have the config of either family.
+//! An `HNet<EitherBlock<A, B>, EitherBlock<A, B>>` holds both block types in
+//! each stack ([`EitherBlock`], ADR-0016). [`HNetShape::init_of`] takes one
+//! list of [`BlockConfig`]s for each stack. A [`HNetStageBlocks`] holds the
+//! lists of the encoder and the decoder of a stage. So each real layer of a
+//! stack can have the config of either block type.
 //!
 //! `forward`, `forward_main` and `fresh_caches` need only [`Block`], so a
 //! bidirectional block ([`BidiBlock`]) can run in a 1-D H-Net (ADR-0015).

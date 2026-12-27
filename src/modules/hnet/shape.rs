@@ -284,7 +284,7 @@ impl HNetShape {
     /// Check the block config lists against the stacks, and give the width
     /// of each stage and that of the main stack (see the module header). Each
     /// panic message names the stage or the stack.
-    fn widths_of<CE: BlockConfig, CM: BlockConfig>(
+    fn check_lists<CE: BlockConfig, CM: BlockConfig>(
         &self,
         stage_lists: &[StageLists<'_, CE>],
         main_blocks: &[CM],
@@ -362,7 +362,7 @@ impl HNetShape {
             );
         }
         let stage_lists: Vec<_> = stage_blocks.iter().map(HNetStageBlocks::lists).collect();
-        let (widths, main_width) = self.widths_of(&stage_lists, main_blocks);
+        let (widths, main_width) = self.check_lists(&stage_lists, main_blocks);
         let (depths, main_depth) = self.residual_depths();
         let zero_linear = |in_dim: usize, out_dim: usize, with_bias: bool| {
             let mut linear = LinearConfig::new(in_dim, out_dim).with_bias(with_bias).init(device);
@@ -420,7 +420,7 @@ impl HNetShape {
                             Some(init_stack(dec_shape, dec_blocks, depth, &format!("decoder of stage {s}"), device)),
                             Some(RmsNormConfig::new(d).init(device)),
                         ),
-                        // `widths_of` refuses a decoder list without a decoder
+                        // `check_lists` refuses a decoder list without a decoder
                         // shape, and the reverse.
                         _ => (None, None, None, None),
                     };
@@ -515,7 +515,7 @@ impl HNetShape {
         stage_lists: &[StageLists<'_, CE>],
         main_blocks: &[CM],
     ) -> crate::optim::MuonPlan {
-        self.widths_of(stage_lists, main_blocks);
+        self.check_lists(stage_lists, main_blocks);
         let mut plan = crate::optim::MuonPlan::empty();
         for (s, (shape, lists)) in self.stages.iter().zip(stage_lists).enumerate() {
             plan = plan.extend(shape.encoder.muon_plan_of(lists.encoder).within(&format!("stages.{s}.encoder.")));
