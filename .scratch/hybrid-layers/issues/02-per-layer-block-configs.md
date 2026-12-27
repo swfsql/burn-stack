@@ -2,7 +2,7 @@
 
 Repo: burn-stack
 
-Status: ready-for-agent
+Status: resolved
 
 Blocked by: 01-either-block-and-per-slot-caches.md
 
