@@ -60,8 +60,10 @@ pub struct InitPolicy {
     #[config(default = "Vec::new()")]
     pub residual_paths: Vec<String>,
 
-    /// The total number of residual branches of the stack: layers × branches
-    /// per layer (the block, plus the feed-forward when there is one). `None`
+    /// The total number of residual branches of the stack: for each virtual
+    /// layer, its block, plus its feed-forward when its real layer has one
+    /// ([`NetworkShape::residual_branches`](crate::modules::NetworkShape::residual_branches)).
+    /// `None`
     /// with a non-empty [`Self::residual_paths`] is a caller error and panics:
     /// the rescale has no meaning without a depth to count.
     #[config(default = "None")]

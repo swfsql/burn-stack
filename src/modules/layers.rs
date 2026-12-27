@@ -251,11 +251,7 @@ where
     /// The real layer of the virtual layer `virtual_idx`, under the layer
     /// schedule of the stack.
     pub(crate) fn real_idx(&self, virtual_idx: usize) -> usize {
-        if let Some((n, schedule)) = &self.n_virtual_layers {
-            schedule.real_idx(virtual_idx, *n, self.n_real_layers)
-        } else {
-            virtual_idx
-        }
+        stack_real_idx(&self.n_virtual_layers, self.n_real_layers, virtual_idx)
     }
 
     /// For each virtual layer, which application of its real layer it is. An
@@ -505,7 +501,8 @@ where
     /// the least common multiple of the values of its real layers. `None`
     /// means that the stack takes no packed rows: a real layer gives `None`.
     /// The block of each real layer is that of its first application
-    /// (`first_applications`).
+    /// (`first_applications`). Each real layer counts, also a real layer that
+    /// the layer schedule does not reach.
     pub fn reset_align(&self, options: &M::Options) -> Option<usize> {
         self.real_reset_aligns(options)
             .into_iter()
@@ -955,6 +952,20 @@ fn lcm(a: usize, b: usize) -> usize {
     }
 }
 
+/// The real layer of the virtual layer `virtual_idx` of a stack of
+/// `n_real_layers` under this optional layer schedule (none ⇒ virtual layer
+/// `i` runs real layer `i`).
+pub(crate) fn stack_real_idx(
+    n_virtual_layers: &Option<(usize, Schedule)>,
+    n_real_layers: usize,
+    virtual_idx: usize,
+) -> usize {
+    match n_virtual_layers {
+        Some((n, schedule)) => schedule.real_idx(virtual_idx, *n, n_real_layers),
+        None => virtual_idx,
+    }
+}
+
 /// The [`Applications`] of a stack of `n_real_layers` under this optional
 /// layer schedule (none ⇒ each real layer applied once).
 fn stack_applications(
@@ -992,23 +1003,32 @@ pub(crate) fn real_layer_has_mlp(has_mlp: bool, mlp_layers: Option<&[bool]>, rea
     has_mlp && mlp_layers.is_none_or(|mask| mask[real])
 }
 
-/// Panic unless the feed-forward mask `mlp_layers` fits the stack: it needs a
-/// feed-forward config (`has_mlp`), and one flag for each real layer.
-pub(crate) fn assert_mlp_layers_fit(has_mlp: bool, mlp_layers: Option<&[bool]>, n_real_layers: usize) {
-    let Some(mask) = mlp_layers else {
-        return;
-    };
-    assert!(
-        has_mlp,
-        "mlp_layers selects the real layers with a feed-forward, but mlp is None. \
-         Set mlp, or set mlp_layers to None.",
-    );
-    assert_eq!(
-        mask.len(),
-        n_real_layers,
-        "mlp_layers needs one flag for each real layer: it has {} flags for {n_real_layers} real layers",
-        mask.len(),
-    );
+/// Panic unless the feed-forward mask and the layer schedule fit a stack of
+/// `n_real_layers` real layers. The mask `mlp_layers` needs a feed-forward
+/// config (`has_mlp`) and one flag for each real layer. The layer schedule
+/// follows [`Schedule::assert_fits`].
+pub(crate) fn assert_mask_and_schedule_fit(
+    has_mlp: bool,
+    mlp_layers: Option<&[bool]>,
+    n_virtual_layers: &Option<(usize, Schedule)>,
+    n_real_layers: usize,
+) {
+    if let Some(mask) = mlp_layers {
+        assert!(
+            has_mlp,
+            "mlp_layers selects the real layers with a feed-forward, but mlp is None. \
+             Set mlp, or set mlp_layers to None.",
+        );
+        assert_eq!(
+            mask.len(),
+            n_real_layers,
+            "mlp_layers needs one flag for each real layer: it has {} flags for {n_real_layers} real layers",
+            mask.len(),
+        );
+    }
+    if let Some((n, schedule)) = n_virtual_layers {
+        schedule.assert_fits(*n, n_real_layers);
+    }
 }
 
 /// Plain (non-serde) factory for [`Layers`]. The serializable config of a
@@ -1097,9 +1117,12 @@ impl<C: BlockConfig> LayersBuilder<C> {
     /// The `d_model` of the stack: the width that each block config gives.
     ///
     /// # Panics
-    /// If two configs give different `d_model` values. The message names both
-    /// real layers and both widths.
+    /// - If [`Self::blocks`] holds neither 1 config nor 1 config for each
+    ///   real layer.
+    /// - If two configs give different `d_model` values. The message names
+    ///   both real layers and both widths.
     pub fn d_model(&self) -> usize {
+        assert_block_count(self.blocks.len(), self.n_real_layers);
         let d_model = self.blocks[0].d_model();
         for (real, block) in self.blocks.iter().enumerate().skip(1) {
             let other = block.d_model();
@@ -1140,7 +1163,7 @@ impl<C: BlockConfig> LayersBuilder<C> {
         self
     }
 
-    /// Add a SwiGLU feed-forward sub-block after the block of each layer that
+    /// Add a feed-forward after the block of each layer that
     /// [`Self::mlp_layers`] selects (see [`Layer`]). `None` keeps only the
     /// block in each layer.
     pub fn with_mlp(mut self, mlp: Option<GatedMlpConfig>) -> Self {
@@ -1184,23 +1207,26 @@ impl<C: BlockConfig> LayersBuilder<C> {
     /// - If [`Self::blocks`] holds neither 1 config nor 1 config for each
     ///   real layer.
     /// - If two configs give different `d_model` values ([`Self::d_model`]).
+    /// - If [`Self::mlp_layers`] is `Some` and [`Self::mlp`] is `None`, or if
+    ///   the mask does not have one flag for each real layer.
     /// - If a [`Schedule::Custom`] vector does not have one index for each
     ///   virtual layer, or holds an index that is not less than
     ///   [`Self::n_real_layers`].
     /// - If [`Self::grad_horizon`] is `Some` and a block of the stack does not
     ///   take one ([`Block::takes_grad_horizon`]).
     pub fn init(&self, device: &Device) -> Layers<C::Block> {
-        assert_block_count(self.blocks.len(), self.n_real_layers);
         let d_model = self.d_model();
         let n_virtual = self
             .n_virtual_layers
             .as_ref()
             .map(|(l, _)| *l)
             .unwrap_or(self.n_real_layers);
-        assert_mlp_layers_fit(self.mlp.is_some(), self.mlp_layers.as_deref(), self.n_real_layers);
-        if let Some((n, schedule)) = &self.n_virtual_layers {
-            schedule.assert_fits(*n, self.n_real_layers);
-        }
+        assert_mask_and_schedule_fit(
+            self.mlp.is_some(),
+            self.mlp_layers.as_deref(),
+            &self.n_virtual_layers,
+            self.n_real_layers,
+        );
         // `Norm2` unties the pre-norm of each feed-forward. A real layer with
         // no feed-forward gets the list without it. When no real layer has a
         // feed-forward, each layer gets the full list, and `Layer::init`

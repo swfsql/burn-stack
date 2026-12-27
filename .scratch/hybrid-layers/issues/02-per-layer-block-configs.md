@@ -380,9 +380,9 @@ for each break finds nothing.
   `norm2_without_any_feed_forward_panics` checks both cases. The ticket does
   not list it.
 - The checks live in crate-private helpers that the builder and the shape
-  share: `block_of`, `assert_block_count`, `real_layer_has_mlp` and
-  `assert_mlp_layers_fit` in `layers.rs`, and `Schedule::assert_fits` in
-  `src/utils/schedule/mod.rs`.
+  share: `block_of`, `assert_block_count`, `real_layer_has_mlp`,
+  `assert_mask_and_schedule_fit` and `stack_real_idx` in `layers.rs`, and
+  `Schedule::assert_fits` in `src/utils/schedule/mod.rs`.
 - `NetworkShape::residual_branches` runs the checks of the mask and of
   `Schedule::Custom` first. `HNetShape::init` reads the depths before it
   builds a stack, so a bad mask then gets the message of the build, not an
@@ -392,8 +392,9 @@ for each break finds nothing.
   and a list of another length panics in the build.
   `NetworkShape::muon_plan_of` panics on a list of another length with the
   message of the build.
-- The shapes share private helpers: `NetworkShape::configure` and `finish`,
-  and `build_with` and `finish` on `LatentShape` and `VocabShape`.
+- The shapes share private helpers: `NetworkShape::configure`, `build_with`
+  on `LatentShape` and `VocabShape`, and `apply_init_and_retie` on each of
+  the three shapes.
 - `assert_plan_fits` of `muon.rs` accepts a tiled spec over a whole number of
   copies of its width. The per-layer plan holds tiled specs.
 - `a_per_layer_plan_scopes_each_real_layer` also runs one training step
@@ -401,9 +402,65 @@ for each break finds nothing.
   ticket ask.
 - `either.rs` builds its mixed stacks with `LayersBuilder::per_layer`. The
   helpers `mixed_stack_from` and `set_real_layer` go.
-- `per_layer.rs` makes `MixedConfig`, `a`, `spec_blocks`, `MASK` and
-  `spec_shape` `pub(super)` for `muon.rs`.
+- `per_layer.rs` makes `MixedConfig`, `left_config`, `mixed_blocks`, `MASK`
+  and `mixed_shape` `pub(super)` for `muon.rs`. The configs `a` and `b` of
+  this ticket are `left_config` and `right_config` in the tests.
 - `GLOSSARY.md` gets no entry for the feed-forward mask: the docs name it with
   the glossary term **Feed-forward**. `docs/file-map.md` does not change: its
   `reference.rs` line covers each test file.
 - The version is `0.54.0`.
+
+### Review result
+
+`/mattpocock-skills:code-review` of the commits since `a789b2c`. The two agents
+ran one after the other. After the fixes: 384 tests passed, 0 failed, 4
+ignored, and `./scripts/check.sh` exits 0.
+
+Standards, fixed:
+
+- The doc of `InitPolicy::residual_depth` (`src/utils/init.rs`) said "layers ×
+  branches per layer". It names the sum over the virtual layers and links
+  `NetworkShape::residual_branches`.
+- The doc of `LayersBuilder::with_mlp` said "SwiGLU feed-forward sub-block",
+  and the knob table of `shape.rs` said "the SwiGLU MLP and its mask". They
+  say "feed-forward" (GLOSSARY: _Avoid_ "SwiGLU block").
+- The header of `shape.rs` said "the JSON ... does not change", which compares
+  with an older state. It states the current rule: one shape serves both
+  config forms.
+- The test helpers named after "the spec" (`spec_blocks`, `spec_builder`,
+  `spec_shape`, `a`, `b`) are `mixed_blocks`, `mixed_builder`, `mixed_shape`,
+  `left_config` and `right_config`. In `muon.rs`, "spec" names a `ProjSpec`
+  only.
+- `residual_branches` held a copy of `Layers::real_idx`. The free function
+  `stack_real_idx` serves both.
+- The build and `residual_branches` each ran the check of the mask and then of
+  the schedule. `assert_mask_and_schedule_fit` holds both checks.
+- `finish` on the shapes is `apply_init_and_retie`.
+
+Standards, not changed:
+
+- The two private `has_mlp` methods (builder and shape) each call
+  `real_layer_has_mlp` with their own fields. ADR-0007 keeps the two types
+  apart.
+- The data clump `(has_mlp, mlp_layers)` and the type `Option<Vec<bool>>`:
+  the ticket fixes the field type.
+- The test of the per-layer plan filters the `gate_proj` specs by hand: it
+  reads `tiled` next to the scope, which `scopes_of` does not give.
+
+Spec, fixed:
+
+- `LayersBuilder::d_model` checks the length of `blocks` first. So a network
+  builder with an empty list panics with the count message, not on an index.
+- The docs of `Layers::reset_align` and `Schedule::Custom` state that a real
+  layer that the schedule does not reach still counts in the reset alignment.
+  The reviewer agreed with the decision to keep it.
+- The `# Panics` list of `LayersBuilder::init` names the two mask checks.
+
+Spec, not changed:
+
+- `assert_plan_fits` accepts a tiled spec over 1 copy. A tiled spec over a
+  layer with 1 application is legal, for example in a stack with no virtual
+  layers over a config that unties `gate_proj`. The per-layer test checks the copy counts
+  through `MuonPlan::describe` and the count of specs for each weight.
+- The checks in `residual_branches` and the `n_real_layers` of `configure`
+  stay. Each is in **Decisions**.

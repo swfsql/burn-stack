@@ -19,7 +19,7 @@
 //!
 //! ```text
 //!   NetworkShape   depth, virtual layers, gradient horizon, residuals, class
-//!                  latents, the SwiGLU MLP and its mask, untied norms, the
+//!                  latents, the feed-forward and its mask, untied norms, the
 //!                  global init policy
 //!   LatentShape    + input_size / output_size / final_norm / class tokens
 //!   VocabShape     + vocab_size / vocab padding / tied LM head
@@ -30,8 +30,9 @@
 //!
 //! **One block config for each real layer.** A stack of real layers of two
 //! block types holds one [`EitherBlockConfig`] for each real layer. Its config
-//! is the pair `{ shape, blocks }`. The shape stays free of blocks, so the
-//! JSON of a `{ shape, block }` config does not change. The methods that take
+//! is the pair `{ shape, blocks }`. The shape stays free of blocks, so one
+//! shape serves a `{ shape, block }` config and a `{ shape, blocks }` config.
+//! The methods that take
 //! one config build each real layer from it. A method with the suffix `_of`
 //! takes a list with one config for each real layer:
 //!
@@ -73,7 +74,9 @@ use crate::modules::{
     Block, BlockConfig, GatedMlpConfig, LatentNetwork, LatentNetworkBuilder, LayerUntied, Layers,
     LayersBuilder, ResidualsConfig, VocabNetwork, VocabNetworkBuilder,
 };
-use crate::modules::layers::{assert_block_count, assert_mlp_layers_fit, block_of, real_layer_has_mlp};
+use crate::modules::layers::{
+    assert_block_count, assert_mask_and_schedule_fit, block_of, real_layer_has_mlp, stack_real_idx,
+};
 use crate::utils::{ClassLatent, ClassToken, GradHorizon, InitPolicy, Schedule};
 use burn::prelude::*;
 
@@ -167,19 +170,17 @@ impl NetworkShape {
     ///
     /// # Panics
     /// If [`Self::mlp_layers`] or a [`Schedule::Custom`] vector does not fit
-    /// the stack, with the messages of
-    /// [`LayersBuilder::init`].
+    /// the stack, with the messages of [`LayersBuilder::init`].
     pub fn residual_branches(&self) -> usize {
-        assert_mlp_layers_fit(self.mlp.is_some(), self.mlp_layers.as_deref(), self.n_real_layers);
-        if let Some((n, schedule)) = &self.n_virtual_layers {
-            schedule.assert_fits(*n, self.n_real_layers);
-        }
-        let real_idx = |i: usize| match &self.n_virtual_layers {
-            Some((n, schedule)) => schedule.real_idx(i, *n, self.n_real_layers),
-            None => i,
-        };
+        assert_mask_and_schedule_fit(
+            self.mlp.is_some(),
+            self.mlp_layers.as_deref(),
+            &self.n_virtual_layers,
+            self.n_real_layers,
+        );
         (0..self.n_applied_layers())
-            .map(|i| 1 + usize::from(self.has_mlp(real_idx(i))))
+            .map(|i| stack_real_idx(&self.n_virtual_layers, self.n_real_layers, i))
+            .map(|real| 1 + usize::from(self.has_mlp(real)))
             .sum()
     }
 
@@ -238,18 +239,18 @@ impl NetworkShape {
 
     /// Allocate the bare layer stack on `device`, with the init policy applied.
     pub fn init<C: BlockConfig>(&self, block: C, device: &Device) -> Layers<C::Block> {
-        self.finish(self.layers(block).init(device))
+        self.apply_init_and_retie(self.layers(block).init(device))
     }
 
     /// [`Self::init`] with one block config for each real layer (see
     /// [`Self::layers_of`]).
     pub fn init_of<C: BlockConfig>(&self, blocks: Vec<C>, device: &Device) -> Layers<C::Block> {
-        self.finish(self.layers_of(blocks).init(device))
+        self.apply_init_and_retie(self.layers_of(blocks).init(device))
     }
 
     /// A built stack with the init policy applied and its untied copies tied
     /// again.
-    fn finish<M: Block>(&self, layers: Layers<M>) -> Layers<M> {
+    fn apply_init_and_retie<M: Block>(&self, layers: Layers<M>) -> Layers<M> {
         self.retie(self.apply_init(layers))
     }
 
@@ -355,18 +356,18 @@ impl LatentShape {
     /// Allocate the network on `device`, with the init policy of the stack
     /// applied.
     pub fn init<C: BlockConfig>(&self, block: C, device: &Device) -> LatentNetwork<C::Block> {
-        self.finish(self.build(block).init(device))
+        self.apply_init_and_retie(self.build(block).init(device))
     }
 
     /// [`Self::init`] with one block config for each real layer (see
     /// [`NetworkShape::layers_of`]).
     pub fn init_of<C: BlockConfig>(&self, blocks: Vec<C>, device: &Device) -> LatentNetwork<C::Block> {
-        self.finish(self.build_of(blocks).init(device))
+        self.apply_init_and_retie(self.build_of(blocks).init(device))
     }
 
     /// A built network with the init policy of the stack applied, and the
     /// untied copies of its stack tied again.
-    fn finish<M: Block>(&self, net: LatentNetwork<M>) -> LatentNetwork<M> {
+    fn apply_init_and_retie<M: Block>(&self, net: LatentNetwork<M>) -> LatentNetwork<M> {
         let mut net = self.stack.apply_init(net);
         net.layers = self.stack.retie(net.layers);
         net
@@ -417,18 +418,18 @@ impl VocabShape {
     /// Allocate the model on `device`, with the init policy of the stack
     /// applied.
     pub fn init<C: BlockConfig>(&self, block: C, device: &Device) -> VocabNetwork<C::Block> {
-        self.finish(self.build(block).init(device))
+        self.apply_init_and_retie(self.build(block).init(device))
     }
 
     /// [`Self::init`] with one block config for each real layer (see
     /// [`NetworkShape::layers_of`]).
     pub fn init_of<C: BlockConfig>(&self, blocks: Vec<C>, device: &Device) -> VocabNetwork<C::Block> {
-        self.finish(self.build_of(blocks).init(device))
+        self.apply_init_and_retie(self.build_of(blocks).init(device))
     }
 
     /// A built network with the init policy of the stack applied, and the
     /// untied copies of its stack tied again.
-    fn finish<M: Block>(&self, net: VocabNetwork<M>) -> VocabNetwork<M> {
+    fn apply_init_and_retie<M: Block>(&self, net: VocabNetwork<M>) -> VocabNetwork<M> {
         let mut net = self.stack.apply_init(net);
         net.layers = self.stack.retie(net.layers);
         net

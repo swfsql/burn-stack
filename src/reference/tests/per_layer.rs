@@ -12,30 +12,32 @@ type Mixed = EitherBlock<RefBlock, RefBlock>;
 /// The config of [`Mixed`].
 pub(super) type MixedConfig = EitherBlockConfig<RefBlockConfig, RefBlockConfig>;
 
-/// The schedule of the stack of the spec: `[L0, L1, R2, L0, L1, L0, R3]`.
+/// The schedule of the mixed stack: `[L0, L1, R2, L0, L1, L0, R3]`.
 const SCHEDULE: [usize; 7] = [0, 1, 2, 0, 1, 0, 3];
 
-/// The `Left` config `a` of the spec.
-pub(super) fn a() -> RefBlockConfig {
+/// The config of the `Left` real layers of the mixed stack.
+pub(super) fn left_config() -> RefBlockConfig {
     block_config().with_reset_align(4)
 }
 
-/// The `Right` config `b` of the spec.
-fn b() -> RefBlockConfig {
+/// The config of the `Right` real layers of the mixed stack.
+fn right_config() -> RefBlockConfig {
     block_config().with_reset_align(6)
 }
 
-/// The block configs of the spec: `[Left(a), Left(a), Right(b), Right(b)]`.
-pub(super) fn spec_blocks(a: RefBlockConfig) -> Vec<MixedConfig> {
-    let left = EitherBlockConfig::Left(a);
-    let right = EitherBlockConfig::Right(b());
+/// The block configs of the mixed stack:
+/// `[Left(left), Left(left), Right(right), Right(right)]`, with `right` from
+/// [`right_config`].
+pub(super) fn mixed_blocks(left: RefBlockConfig) -> Vec<MixedConfig> {
+    let left = EitherBlockConfig::Left(left);
+    let right = EitherBlockConfig::Right(right_config());
     vec![left.clone(), left, right.clone(), right]
 }
 
-/// The builder of the stack of the spec: one config for each real layer, and
-/// 7 virtual layers under [`SCHEDULE`].
-fn spec_builder() -> LayersBuilder<MixedConfig> {
-    LayersBuilder::per_layer(spec_blocks(a()))
+/// The builder of the mixed stack: one config for each real layer, and 7
+/// virtual layers under [`SCHEDULE`].
+fn mixed_builder() -> LayersBuilder<MixedConfig> {
+    LayersBuilder::per_layer(mixed_blocks(left_config()))
         .with_n_virtual_layers(Some((7, Schedule::Custom(SCHEDULE.to_vec()))))
 }
 
@@ -54,7 +56,7 @@ fn block_variants(layers: &Layers<Mixed>) -> Vec<char> {
 /// Each real layer of a per-layer stack holds the variant of its own config.
 #[test]
 fn a_per_layer_stack_holds_the_variant_of_each_config() {
-    let layers = spec_builder().init(&test_device());
+    let layers = mixed_builder().init(&test_device());
     assert_eq!(block_variants(&layers), ['L', 'L', 'R', 'R']);
 }
 
@@ -82,13 +84,13 @@ fn assert_forward_equals_step_unrolled(layers: &Layers<Mixed>, device: &Device) 
 #[test]
 fn a_per_layer_stack_forward_equals_step_unrolled() {
     let device = test_device();
-    assert_forward_equals_step_unrolled(&spec_builder().init(&device), &device);
+    assert_forward_equals_step_unrolled(&mixed_builder().init(&device), &device);
 }
 
 /// One config builds each real layer.
 #[test]
 fn one_config_builds_each_real_layer() {
-    let layers = LayersBuilder::new(3, EitherBlockConfig::<_, RefBlockConfig>::Left(a())).init(&test_device());
+    let layers = LayersBuilder::new(3, EitherBlockConfig::<_, RefBlockConfig>::Left(left_config())).init(&test_device());
     assert_eq!(block_variants(&layers), ['L', 'L', 'L']);
 }
 
@@ -97,7 +99,7 @@ fn one_config_builds_each_real_layer() {
 #[test]
 #[should_panic(expected = "the stack has 3 real layers, but 2 block configs")]
 fn a_block_list_of_the_wrong_length_panics() {
-    let blocks: Vec<MixedConfig> = vec![EitherBlockConfig::Left(a()); 2];
+    let blocks: Vec<MixedConfig> = vec![EitherBlockConfig::Left(left_config()); 2];
     let _ = LayersBuilder { n_real_layers: 3, ..LayersBuilder::per_layer(blocks) }.init(&test_device());
 }
 
@@ -115,7 +117,7 @@ fn two_widths_in_one_stack_panic() {
 #[test]
 #[should_panic(expected = "Schedule::Custom has 6 entries, but the stack has 7 virtual layers")]
 fn a_short_custom_schedule_panics() {
-    let _ = LayersBuilder::per_layer(spec_blocks(a()))
+    let _ = LayersBuilder::per_layer(mixed_blocks(left_config()))
         .with_n_virtual_layers(Some((7, Schedule::Custom(SCHEDULE[..6].to_vec()))))
         .init(&test_device());
 }
@@ -125,7 +127,7 @@ fn a_short_custom_schedule_panics() {
 #[test]
 #[should_panic(expected = "Schedule::Custom maps virtual layer 2 to real layer 4, but the stack has 4 real layers")]
 fn a_custom_index_past_the_real_layers_panics() {
-    let _ = LayersBuilder::per_layer(spec_blocks(a()))
+    let _ = LayersBuilder::per_layer(mixed_blocks(left_config()))
         .with_n_virtual_layers(Some((4, Schedule::Custom(vec![0, 1, 4, 3]))))
         .init(&test_device());
 }
@@ -141,7 +143,7 @@ fn a_custom_schedule_that_skips_a_real_layer_builds() {
     assert_eq!(applications, [3, 1, 1]);
 }
 
-/// The feed-forward mask of the spec: real layers 2 and 3 have the
+/// The feed-forward mask of the mixed stack: real layers 2 and 3 have the
 /// feed-forward.
 pub(super) const MASK: [bool; 4] = [false, false, true, true];
 
@@ -150,9 +152,9 @@ fn mlp() -> GatedMlpConfig {
     GatedMlpConfig::new(D_MODEL, 2 * D_MODEL)
 }
 
-/// The stack of the spec, with a feed-forward on the real layers of `mask`.
+/// The mixed stack, with a feed-forward on the real layers of `mask`.
 fn masked_builder(mask: &[bool]) -> LayersBuilder<MixedConfig> {
-    spec_builder().with_mlp(Some(mlp())).with_mlp_layers(Some(mask.to_vec()))
+    mixed_builder().with_mlp(Some(mlp())).with_mlp_layers(Some(mask.to_vec()))
 }
 
 /// Whether each real layer has a feed-forward: its `mlp` and its `norm2`.
@@ -189,7 +191,7 @@ fn a_masked_stack_forward_equals_step_unrolled() {
 #[test]
 #[should_panic(expected = "mlp_layers selects the real layers with a feed-forward, but mlp is None")]
 fn a_mask_without_a_feed_forward_panics() {
-    let _ = spec_builder().with_mlp_layers(Some(MASK.to_vec())).init(&test_device());
+    let _ = mixed_builder().with_mlp_layers(Some(MASK.to_vec())).init(&test_device());
 }
 
 /// A feed-forward mask needs one flag for each real layer.
@@ -211,8 +213,8 @@ fn norm2_copies<M: Block>(layers: &Layers<M>) -> Vec<Option<usize>> {
 
 /// `LayerUntied::Norm2` unties the `norm2` of each real layer with a
 /// feed-forward, and the build passes over the real layers with none. Under
-/// the schedule of the spec, real layers 2 and 3 have 1 application each. So
-/// a cyclic schedule of 8 virtual layers gives each real layer 2 copies.
+/// [`SCHEDULE`], real layers 2 and 3 have 1 application each. So a cyclic
+/// schedule of 8 virtual layers gives each real layer 2 copies.
 #[test]
 fn norm2_unties_only_the_layers_with_a_feed_forward() {
     let device = test_device();
@@ -230,9 +232,9 @@ fn norm2_unties_only_the_layers_with_a_feed_forward() {
     assert_forward_equals_step_unrolled(&layers, &device);
 }
 
-/// The shape of the stack of the spec, with a feed-forward on each real
+/// The shape of the mixed stack, with a feed-forward on each real
 /// layer.
-pub(super) fn spec_shape() -> NetworkShape {
+pub(super) fn mixed_shape() -> NetworkShape {
     NetworkShape::new(4)
         .with_n_virtual_layers(Some((7, Schedule::Custom(SCHEDULE.to_vec()))))
         .with_mlp(Some(mlp()))
@@ -243,8 +245,8 @@ pub(super) fn spec_shape() -> NetworkShape {
 /// [`SCHEDULE`] and [`MASK`], virtual layers 2 and 6 have a feed-forward.
 #[test]
 fn the_residual_branches_count_the_feed_forward_of_each_virtual_layer() {
-    assert_eq!(spec_shape().with_mlp_layers(Some(MASK.to_vec())).residual_branches(), 7 + 2);
-    assert_eq!(spec_shape().residual_branches(), 7 * 2);
+    assert_eq!(mixed_shape().with_mlp_layers(Some(MASK.to_vec())).residual_branches(), 7 + 2);
+    assert_eq!(mixed_shape().residual_branches(), 7 * 2);
 }
 
 /// A JSON of a [`NetworkShape`] with no `mlp_layers` field loads, with no
@@ -273,7 +275,7 @@ fn an_old_network_shape_json_loads_with_no_mask() {
 #[test]
 fn norm2_without_any_feed_forward_panics() {
     let untied = vec![LayerUntied::Norm2];
-    let no_mlp = spec_builder().with_untied(untied.clone());
+    let no_mlp = mixed_builder().with_untied(untied.clone());
     let no_flag = masked_builder(&[false; 4]).with_untied(untied);
     for (label, builder) in [("no mlp", no_mlp), ("no flag", no_flag)] {
         let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| builder.init(&test_device()))) else {

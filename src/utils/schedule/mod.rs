@@ -47,7 +47,9 @@ pub enum Schedule {
     ///
     /// A real layer that the vector does not reach stays legal. The build
     /// still makes it, once. No virtual layer runs it, so its weights get no
-    /// gradient.
+    /// gradient. It still counts in
+    /// [`Layers::reset_align`](crate::modules::Layers::reset_align), so a block
+    /// that takes no packed rows refuses them for the whole stack.
     ///
     /// # Example
     /// - virtual len = 8, real len = 3, custom = `[0, 1, 2, 2, 1, 0, 0, 0]`:\

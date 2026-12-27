@@ -312,18 +312,19 @@ fn scopes_of<'a>(plan: &'a MuonPlan, path: &str) -> Vec<&'a [String]> {
     plan.specs.iter().filter(|spec| spec.path == path).map(|spec| spec.within.as_slice()).collect()
 }
 
-/// The per-layer plan of the stack of the spec, with an untied `gate_proj` in
-/// the config `a` only. Real layers 0 and 1 hold 3 and 2 copies of
-/// `gate_proj`, and real layers 2 and 3 hold 1 each. One path then has two
-/// column layouts. The scope of each real layer gives each weight the spec of
-/// its own layer. The module optimizer of the plan takes one training step.
+/// The per-layer plan of the mixed stack of `per_layer.rs`, with an untied
+/// `gate_proj` in the `Left` config only. Real layers 0 and 1 hold 3 and 2
+/// copies of `gate_proj`, and real layers 2 and 3 hold 1 each. One path then
+/// has two column layouts. The scope of each real layer gives each weight the
+/// spec of its own layer. The module optimizer of the plan takes one training
+/// step.
 #[test]
 fn a_per_layer_plan_scopes_each_real_layer() {
-    use super::per_layer::{a, spec_blocks, spec_shape};
+    use super::per_layer::{left_config, mixed_blocks, mixed_shape};
 
     let device = test_device().autodiff();
-    let blocks = spec_blocks(a().with_untied(vec![RefUntied::GateProj]));
-    let shape = LatentShape::new(D_MODEL, D_MODEL, spec_shape());
+    let blocks = mixed_blocks(left_config().with_untied(vec![RefUntied::GateProj]));
+    let shape = LatentShape::new(D_MODEL, D_MODEL, mixed_shape());
     let plan = shape.stack.muon_plan_of(&blocks);
     let model = shape.init_of(blocks, &device);
     let params = float_params(&model);
@@ -379,11 +380,11 @@ fn a_per_layer_plan_scopes_each_real_layer() {
 /// of its own real layer.
 #[test]
 fn a_per_layer_plan_scopes_each_feed_forward() {
-    use super::per_layer::{MASK, a, spec_blocks, spec_shape};
+    use super::per_layer::{MASK, left_config, mixed_blocks, mixed_shape};
 
     let device = test_device();
-    let blocks = spec_blocks(a());
-    let shape = VocabShape::new(20, spec_shape().with_mlp_layers(Some(MASK.to_vec())));
+    let blocks = mixed_blocks(left_config());
+    let shape = VocabShape::new(20, mixed_shape().with_mlp_layers(Some(MASK.to_vec())));
     let plan = shape.stack.muon_plan_of(&blocks);
     let params = float_params(&shape.init_of(blocks, &device));
 
