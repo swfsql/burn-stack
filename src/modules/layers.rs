@@ -11,6 +11,7 @@ use crate::utils::class::{
 use crate::utils::{ClassCursor, ClassCursors, ClassLatent, Packed, Padding};
 use burn::module::Param;
 use burn::prelude::*;
+use std::borrow::Cow;
 
 /// The layer stack: [`Layer`]s with an optional layer schedule. One struct for
 /// every family. After each layer, the residual join of [`Self::residuals`]
@@ -169,6 +170,14 @@ impl<M: Block> Layers<M> {
              Such a block does not support a gradient horizon. Set grad_horizon to `None`.",
         );
     }
+
+    /// Each real layer as its first application sees it
+    /// ([`Layer::application`]). The tensors of an untied block hold the copy
+    /// of each application, and this view holds one copy. The fresh caches and
+    /// the reset alignment of the stack read the block of this view.
+    fn first_applications(&self) -> Vec<Cow<'_, Layer<M>>> {
+        self.real_layers.iter().map(|layer| layer.application(0)).collect()
+    }
 }
 
 impl<M: Block> Layers<M>
@@ -229,12 +238,11 @@ where
     /// real layer. So in a stack of real layers of different blocks, each
     /// virtual layer gets the cache of its block.
     ///
-    /// The block of each real layer is that of its first application. The
-    /// tensors of an untied block hold the copy of each application, and this
-    /// view holds one copy. The call runs `fresh_cache` once for each virtual
-    /// layer, so each virtual layer has its own buffers.
+    /// The block of each real layer is that of its first application
+    /// (`first_applications`). The call runs `fresh_cache` once for each
+    /// virtual layer, so each virtual layer has its own buffers.
     pub fn fresh_caches(&self, batch: usize, device: &Device) -> Vec<M::Cache> {
-        let views: Vec<_> = self.real_layers.iter().map(|layer| layer.application(0)).collect();
+        let views = self.first_applications();
         (0..self.n_virtual_count())
             .map(|i| views[self.real_idx(i)].block.fresh_cache(batch, device))
             .collect()
@@ -496,7 +504,8 @@ where
     /// [`CausalBlock::reset_align`] of its block. So the value of the stack is
     /// the least common multiple of the values of its real layers. `None`
     /// means that the stack takes no packed rows: a real layer gives `None`.
-    /// The block of each real layer is that of its first application.
+    /// The block of each real layer is that of its first application
+    /// (`first_applications`).
     pub fn reset_align(&self, options: &M::Options) -> Option<usize> {
         self.real_reset_aligns(options)
             .into_iter()
@@ -506,7 +515,7 @@ where
     /// The [`CausalBlock::reset_align`] of each real layer, from the block of
     /// its first application.
     fn real_reset_aligns(&self, options: &M::Options) -> Vec<Option<usize>> {
-        self.real_layers.iter().map(|layer| layer.application(0).block.reset_align(options)).collect()
+        self.first_applications().iter().map(|layer| layer.block.reset_align(options)).collect()
     }
 
     /// [`Self::forward`] over packed rows (see [`crate::utils::packing`]). At

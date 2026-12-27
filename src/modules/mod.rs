@@ -11,7 +11,8 @@
 //! implements both traits to join the crate. A [`BidiBlock`] of the blocks of
 //! a family is a block and not a causal block, so a bidirectional stack is a
 //! `Layers<BidiBlock<M>>`. An [`EitherBlock`] holds a block of one of two
-//! types, so a `Layers<EitherBlock<A, B>>` holds real layers of two families.
+//! types, so a `Layers<EitherBlock<A, B>>` holds real layers of two block
+//! types.
 //!
 //! The [`shape`] types are their *serializable* counterparts
 //! ([`NetworkShape`]/[`LatentShape`]/[`VocabShape`]): the same knobs, with the

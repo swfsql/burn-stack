@@ -408,3 +408,35 @@ finds nothing.
 - The header of `src/lib.rs` names `EitherBlock<A, B>` beside `BidiBlock<M>`.
   The prelude does not change.
 - The version stays `0.53.0`.
+
+### Review result
+
+`/mattpocock-skills:code-review` of the commits since `909c9e4`. The two agents
+ran one after the other.
+
+Standards, fixed:
+
+- The header of `src/modules/mod.rs` said "two families". An either block of
+  two `RefBlock`s holds one family, so it says "two block types".
+- The config docs of `either.rs` and `bidi.rs` said "takes no generics today"
+  and told what a later derive replaces. They state the rule of Burn 0.22.1
+  only.
+- `Layers::fresh_caches` and `Layers::real_reset_aligns` each built the view
+  of the first application of each real layer. The private
+  `Layers::first_applications` builds it for both.
+- In `either.rs` (tests), `assert_same_mixed_caches` calls
+  `assert_same_caches`, one accessor `ref_cache` replaces three matches, a
+  helper `set_real_layer` replaces two `Layer::init` calls, and the type
+  `Switch` is `MixedWithSwitch`.
+
+Standards, not changed:
+
+- The list of the contracts in `block_contract/tests.rs` is a third copy. It
+  follows the two lists that the file already has.
+- The `'L'` and `'R'` characters of the tests stay: they are local to one file.
+- The `0` branch of `lcm` stays: it stops a division by zero.
+
+Spec: no missing or wrong item. Three notes, each accepted: the assert of
+`forward_packed` reads `real_reset_aligns`, so it can name the layer. The record
+test compares with `== 0.0`, as the test that it copies. M4 does not compile.
+The extra doc lines and the `pub(super)` helpers serve the ticket.

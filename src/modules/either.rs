@@ -188,11 +188,11 @@ impl<A: CausalBlock, B: CausalBlock> CausalBlock for EitherBlock<A, B> {
 
 /// Config for [`EitherBlock`]: the config of the block of one variant.
 ///
-/// The `#[derive(Config)]` of Burn takes no generics today. So this enum
+/// The `#[derive(Config)]` of Burn 0.22.1 takes no generics. So this enum
 /// derives the serde traits, and this file writes the other parts by hand, as
 /// the derive writes them: the empty [`Config`] impl and
 /// [`Display`](core::fmt::Display). The derive writes no `new` for an enum, so
-/// this type has none. When the derive takes generics, it replaces them.
+/// this type has none.
 ///
 /// The JSON is externally tagged, for example `{"Left": {...}}`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

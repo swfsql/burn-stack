@@ -167,11 +167,10 @@ where
 
 /// Config for [`BidiBlock`].
 ///
-/// The `#[derive(Config)]` of Burn takes no generics today. So this struct
+/// The `#[derive(Config)]` of Burn 0.22.1 takes no generics. So this struct
 /// derives the serde traits, and this file writes the other parts by hand, as
 /// the derive writes them: the empty [`Config`] impl, [`Self::new`],
-/// [`Self::with_shared_block`] and [`Display`](core::fmt::Display). When the
-/// derive takes generics, it replaces them.
+/// [`Self::with_shared_block`] and [`Display`](core::fmt::Display).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BidiBlockConfig<C> {
     /// The config of each inner block.

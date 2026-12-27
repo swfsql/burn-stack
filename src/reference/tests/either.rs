@@ -39,9 +39,15 @@ fn mixed_stack_from(builder: LayersBuilder<MixedConfig>, device: &Device) -> Lay
     let right: MixedConfig = EitherBlockConfig::Right(block_config().with_reset_align(6));
     let mut layers = builder.init(device);
     for r in [2, 3] {
-        layers.real_layers[r] = Layer::init(right.init_block(device), D_MODEL, None, &[], 1, device);
+        set_real_layer(&mut layers, r, &right, device);
     }
     layers
+}
+
+/// Put a new layer of `config` in place of real layer `r` of `layers`, for 1
+/// application, with no feed-forward.
+fn set_real_layer<C: BlockConfig>(layers: &mut Layers<C::Block>, r: usize, config: &C, device: &Device) {
+    layers.real_layers[r] = Layer::init(config.init_block(device), D_MODEL, None, &[], 1, device);
 }
 
 /// The mixed stack of [`mixed_builder`].
@@ -60,10 +66,10 @@ fn variants(caches: &[MixedCache]) -> Vec<char> {
         .collect()
 }
 
-/// The state of a cache of either variant.
-fn state(cache: &MixedCache) -> Tensor<2> {
+/// The [`RefCache`] of a cache of either variant.
+fn ref_cache(cache: &MixedCache) -> &RefCache {
     match cache {
-        EitherCache::Left(cache) | EitherCache::Right(cache) => cache.state_bd.clone(),
+        EitherCache::Left(cache) | EitherCache::Right(cache) => cache,
     }
 }
 
@@ -71,10 +77,8 @@ fn state(cache: &MixedCache) -> Tensor<2> {
 /// cache in `want`.
 fn assert_same_mixed_caches(want: &[MixedCache], got: &[MixedCache], label: &str) {
     assert_eq!(variants(want), variants(got), "{label}: the variants of the caches differ");
-    for (i, (want, got)) in want.iter().zip(got).enumerate() {
-        let diff = max_rel_diff(state(got), state(want));
-        assert!(diff < dtype_tol(TOL), "{label}: the final caches of virtual layer {i} differ by {diff}");
-    }
+    let inner = |caches: &[MixedCache]| caches.iter().map(|cache| ref_cache(cache).clone()).collect::<Vec<_>>();
+    assert_same_caches(&inner(want), &inner(got), label);
 }
 
 /// The fresh cache of each virtual layer has the variant of its own real
@@ -180,14 +184,13 @@ fn a_mixed_stack_forward_packed_equals_each_segment_alone() {
         let (alone, alone_caches) = layers.forward(tokens, None, ((), ()), None, None);
         assert_same_outputs(alone, segment_of(y.clone(), b, start, end), &label);
         if end == width {
-            let rows: Vec<MixedCache> = caches
+            assert_eq!(variants(&alone_caches), variants(&caches), "{label}: the variants of the caches differ");
+            let rows: Vec<RefCache> = caches
                 .iter()
-                .map(|cache| match cache {
-                    EitherCache::Left(c) => EitherCache::Left(RefCache { state_bd: c.state_bd.clone().narrow(0, b, 1) }),
-                    EitherCache::Right(c) => EitherCache::Right(RefCache { state_bd: c.state_bd.clone().narrow(0, b, 1) }),
-                })
+                .map(|cache| RefCache { state_bd: ref_cache(cache).state_bd.clone().narrow(0, b, 1) })
                 .collect();
-            assert_same_mixed_caches(&alone_caches, &rows, &label);
+            let alone: Vec<RefCache> = alone_caches.iter().map(|cache| ref_cache(cache).clone()).collect();
+            assert_same_caches(&alone, &rows, &label);
         }
     }
 
@@ -196,17 +199,18 @@ fn a_mixed_stack_forward_packed_equals_each_segment_alone() {
     assert!(emb.val().grad(&grads).is_some(), "a class latent trains from its slots");
 }
 
-/// A block of a stack with a layer that takes no packed rows.
-type Switch = EitherBlock<RefBlock, HorizonSwitchBlock>;
+/// An either block whose `Right` variant is a [`HorizonSwitchBlock`]: a block
+/// that takes no packed rows, and that can refuse a gradient horizon.
+type MixedWithSwitch = EitherBlock<RefBlock, HorizonSwitchBlock>;
 
 /// A stack of 2 real layers: a `Left` [`RefBlock`], then a `Right`
 /// [`HorizonSwitchBlock`] that gives `takes_grad_horizon`. The
 /// `HorizonSwitchBlock` takes no packed rows.
-fn switch_stack(takes_grad_horizon: bool, device: &Device) -> Layers<Switch> {
+fn switch_stack(takes_grad_horizon: bool, device: &Device) -> Layers<MixedWithSwitch> {
     type Config = EitherBlockConfig<RefBlockConfig, HorizonSwitchBlockConfig>;
     let right: Config = EitherBlockConfig::Right(refusing_config().with_takes_grad_horizon(takes_grad_horizon));
     let mut layers = LayersBuilder::new(2, Config::Left(block_config())).init(device);
-    layers.real_layers[1] = Layer::init(right.init_block(device), D_MODEL, None, &[], 1, device);
+    set_real_layer(&mut layers, 1, &right, device);
     layers
 }
 
