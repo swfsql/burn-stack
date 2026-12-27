@@ -58,7 +58,7 @@ fn packed_layout(block: &RefBlock, lead: usize, device: &Device) -> (Packed, Vec
 /// Each segment of `starts` as `(row, start, end)`. A segment ends at the next
 /// start or at the end of the row. So the gap after a segment runs as a part
 /// of that segment, and the tests compare every position.
-fn packed_segments(starts: &[Vec<usize>], width: usize) -> Vec<(usize, usize, usize)> {
+pub(super) fn packed_segments(starts: &[Vec<usize>], width: usize) -> Vec<(usize, usize, usize)> {
     let mut segments = Vec::new();
     for (b, row) in starts.iter().enumerate() {
         for (i, &start) in row.iter().enumerate() {
@@ -69,7 +69,7 @@ fn packed_segments(starts: &[Vec<usize>], width: usize) -> Vec<(usize, usize, us
 }
 
 /// The part `[start, end)` of row `b`, with the batch axis kept.
-fn segment_of(tensor: Tensor<3>, b: usize, start: usize, end: usize) -> Tensor<3> {
+pub(super) fn segment_of(tensor: Tensor<3>, b: usize, start: usize, end: usize) -> Tensor<3> {
     tensor.narrow(0, b, 1).narrow(1, start, end - start)
 }
 

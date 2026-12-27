@@ -10,7 +10,8 @@
 //! their prime and their packed rows need [`CausalBlock`]. A family
 //! implements both traits to join the crate. A [`BidiBlock`] of the blocks of
 //! a family is a block and not a causal block, so a bidirectional stack is a
-//! `Layers<BidiBlock<M>>`.
+//! `Layers<BidiBlock<M>>`. An [`EitherBlock`] holds a block of one of two
+//! types, so a `Layers<EitherBlock<A, B>>` holds real layers of two families.
 //!
 //! The [`shape`] types are their *serializable* counterparts
 //! ([`NetworkShape`]/[`LatentShape`]/[`VocabShape`]): the same knobs, with the
@@ -29,6 +30,8 @@ pub mod bidi;
 /// The cache traversal ([`CacheTensors`]) and the backend hop that follows
 /// from it.
 pub mod cache;
+/// The either block: one block of one of two block types ([`EitherBlock`]).
+pub mod either;
 /// A Pre-LN norm around one block, with an optional feed-forward part
 /// ([`Layer`]).
 pub mod layer;
@@ -82,6 +85,7 @@ pub use norm::rms_norm_gated::{RmsNormGated, RmsNormGatedConfig};
 pub use norm::rms_score::{normed_score, rms_denom, score_scale};
 
 pub use bidi::{BidiBlock, BidiBlockConfig, BidiCache, OutputMerge, OutputMergeConfig};
+pub use either::{EitherBlock, EitherBlockConfig, EitherCache};
 pub use cache::{
     CacheTensors, TensorZip, cache_detach, cache_device, cache_from_inner, cache_to_inner, lift,
 };
@@ -114,10 +118,10 @@ pub use network::{
 /// stack to the inner backend for its untracked spans. A
 /// `#[derive(Module)]` block satisfies both.
 ///
-/// A block always gets a cache. A container starts each slot from
-/// [`Self::fresh_cache`], and the caches of a layer stack are a
-/// `Vec<Self::Cache>`, one cache for each virtual layer. Outside of this
-/// trait, the API of a family can take an `Option` of its cache.
+/// A block always gets a cache. A container starts each virtual layer from
+/// the [`Self::fresh_cache`] of its own real layer. The caches of a layer
+/// stack are a `Vec<Self::Cache>`, one cache for each virtual layer. Outside
+/// of this trait, the API of a family can take an `Option` of its cache.
 pub trait Block: Module + burn::module::ModuleDisplay {
     /// The cache of one block (the state of one layer). Its traversal
     /// ([`CacheTensors`]) gives the backend hop and the detach of the cache.
@@ -145,9 +149,12 @@ pub trait Block: Module + burn::module::ModuleDisplay {
 
     /// The fresh cache of one layer, for `batch` rows on `device`. The same
     /// cache serves `block_forward`, and `block_step` of a [`CausalBlock`]. A
-    /// container starts each slot from it, because a block always gets a
-    /// cache. A container calls it once for each slot, so each slot has its
-    /// own buffers (a captured step writes each slot in place).
+    /// container starts each virtual layer from the fresh cache of the block
+    /// of its own real layer, because a block always gets a cache. So in a
+    /// stack of real layers of different blocks (for example of
+    /// [`EitherBlock`]s), each virtual layer gets the cache of its block. A
+    /// container calls it once for each virtual layer, so each virtual layer
+    /// has its own buffers (a captured step writes each cache in place).
     fn fresh_cache(&self, batch: usize, device: &Device) -> Self::Cache;
 
     /// The parameters of this block that its layer holds **once per
@@ -236,7 +243,8 @@ pub trait CausalBlock: Block {
     /// The reset alignment of this block for `options`: the block accepts a
     /// reset only at a multiple of this value. `None` means that the block
     /// takes no packed rows, which matches the default of
-    /// [`Self::block_forward_packed`].
+    /// [`Self::block_forward_packed`]. A layer stack combines the values of
+    /// its real layers ([`Layers::reset_align`]).
     fn reset_align(&self, options: &Self::Options) -> Option<usize> {
         let _ = options;
         None

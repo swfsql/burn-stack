@@ -17,7 +17,7 @@ of this ticket build their mixed stack by hand.
 
 ### Step 1: the compile check
 
-- [ ] Before any other work, check that this derive compiles on Burn 0.22.1:
+- [x] Before any other work, check that this derive compiles on Burn 0.22.1:
 
   ```rust
   #[derive(Module, Debug)]
@@ -31,28 +31,28 @@ of this ticket build their mixed stack by hand.
   (`burn-core-0.22.1/tests/test_derive_module.rs`, `ModuleEnumWithGenericModule`).
   Also check that `Layers<EitherBlock<RefBlock, RefBlock>>` compiles, with a
   `Module::valid` call and a `Module::visit` call on it.
-- [ ] If the derive does not compile, stop. Record the compiler error under
+- [x] If the derive does not compile, stop. Record the compiler error under
   `## Comments`, and set `Status: needs-info`.
 
 ### Types
 
-- [ ] Add the module `src/modules/either.rs`, and export `EitherBlock`,
+- [x] Add the module `src/modules/either.rs`, and export `EitherBlock`,
   `EitherCache` and `EitherBlockConfig` from `src/modules/mod.rs`. Give the
   module a header that states the variants, the options, the cache rule and the
   path segment of each variant.
-- [ ] `EitherBlock<A: Module, B: Module> { Left(A), Right(B) }`, with
+- [x] `EitherBlock<A: Module, B: Module> { Left(A), Right(B) }`, with
   `#[derive(Module, Debug)]`. Add `#[allow(clippy::large_enum_variant)]` if
   clippy asks for it.
-- [ ] `EitherCache<CA, CB> { Left(CA), Right(CB) }`, with `#[derive(Clone, Debug)]`.
+- [x] `EitherCache<CA, CB> { Left(CA), Right(CB) }`, with `#[derive(Clone, Debug)]`.
   It holds run-time state, and it is not a `Module`.
-- [ ] `impl<CA: CacheTensors, CB: CacheTensors> CacheTensors for EitherCache<CA, CB>`.
+- [x] `impl<CA: CacheTensors, CB: CacheTensors> CacheTensors for EitherCache<CA, CB>`.
   `zip_tensors` pairs `Left` with `Left` and `Right` with `Right`. Two different
   variants panic with the message "the two caches differ in variant". Copy
   `impl CacheTensors for MambaCache` of burn-mamba (`src/family/block.rs`).
 
 ### `Block` and `CausalBlock`
 
-- [ ] `impl<A: Block, B: Block> Block for EitherBlock<A, B>`:
+- [x] `impl<A: Block, B: Block> Block for EitherBlock<A, B>`:
   - `type Cache = EitherCache<A::Cache, B::Cache>`.
   - `type Options = (A::Options, B::Options)`. A `Left` block reads `options.0`,
     and a `Right` block reads `options.1`. So one value serves each layer of a
@@ -62,67 +62,67 @@ of this ticket build their mixed stack by hand.
     call the method of the block of `self`.
   - A cache of the other variant panics with the message "the cache variant does
     not match the variant of the block".
-- [ ] `impl<A: CausalBlock, B: CausalBlock> CausalBlock for EitherBlock<A, B>`:
+- [x] `impl<A: CausalBlock, B: CausalBlock> CausalBlock for EitherBlock<A, B>`:
   - `block_step` and `block_forward_packed` call the method of the block of
     `self`. The cache and the origin must both have the variant of the block.
     Each one panics with the message above if not.
   - `reset_align(options)` gives `a.reset_align(&options.0)` for `Left` and
     `b.reset_align(&options.1)` for `Right`. One block has one variant, so the
     block does not combine two values.
-- [ ] Each impl has a doc comment that gives its rule. `takes_grad_horizon` gives
+- [x] Each impl has a doc comment that gives its rule. `takes_grad_horizon` gives
   the answer of the one block that the variant holds.
 
 ### `EitherBlockConfig`
 
-- [ ] `EitherBlockConfig<CA, CB> { Left(CA), Right(CB) }`. It derives `Debug`,
+- [x] `EitherBlockConfig<CA, CB> { Left(CA), Right(CB) }`. It derives `Debug`,
   `Clone`, `serde::Serialize` and `serde::Deserialize`. It does not derive
   `Config`, because the derive of Burn 0.22.1 takes no generics.
-- [ ] Write the parts of `#[derive(Config)]` by hand, as `BidiBlockConfig` in
+- [x] Write the parts of `#[derive(Config)]` by hand, as `BidiBlockConfig` in
   `src/modules/bidi.rs` does:
   - `impl<CA: BlockConfig, CB: BlockConfig> Config for EitherBlockConfig<CA, CB> {}`,
   - `Display` through `burn::config::config_to_json`.
   - The derive of an enum writes no `new`, so this type has none.
-- [ ] `impl<CA: BlockConfig, CB: BlockConfig> BlockConfig for EitherBlockConfig<CA, CB>`,
+- [x] `impl<CA: BlockConfig, CB: BlockConfig> BlockConfig for EitherBlockConfig<CA, CB>`,
   with `type Block = EitherBlock<CA::Block, CB::Block>`. `d_model` and
   `init_block` call the config of the variant. Add the bounds on the options
   that the compiler asks for.
-- [ ] `muon_projections` gives the specs of the config of the variant, with no
+- [x] `muon_projections` gives the specs of the config of the variant, with no
   more scope. Ticket 02 scopes the specs of each real layer.
 
 ### The stack
 
-- [ ] `Layers::fresh_caches` makes one `application(0)` view for each real layer.
+- [x] `Layers::fresh_caches` makes one `application(0)` view for each real layer.
   It then makes the fresh cache of virtual layer `i` from the view of real layer
   `real_idx(i)`. It still calls `fresh_cache` once for each virtual layer, so
   each virtual layer has its own buffers. Remove `fresh_caches_for`, or change
   it to take the views.
-- [ ] Update the docs of `Layers::fresh_caches` and of `Block::fresh_cache` in
+- [x] Update the docs of `Layers::fresh_caches` and of `Block::fresh_cache` in
   `src/modules/mod.rs`. Each virtual layer gets the fresh cache of its own real
   layer.
-- [ ] Add `Layers::reset_align(&self, options: &M::Options) -> Option<usize>` in
+- [x] Add `Layers::reset_align(&self, options: &M::Options) -> Option<usize>` in
   the `impl<M: CausalBlock>` of `Layers`. It gives `None` when a real layer gives
   `None`. If not, it gives the least common multiple of the values of the real
   layers. Use `application(0)` of each real layer. Write a private `gcd` helper.
-- [ ] `Layers::forward_packed` asserts that `Layers::reset_align(&options)` is
+- [x] `Layers::forward_packed` asserts that `Layers::reset_align(&options)` is
   `Some`, before its loop. The message names the first real layer that gives
   `None`: "real layer {r} takes no packed rows (its reset_align is None)".
-- [ ] Update the module docs of `src/utils/packing.rs`. A caller of a stack
+- [x] Update the module docs of `src/utils/packing.rs`. A caller of a stack
   gives `Layers::reset_align` to `Packed::from_starts`.
 
 ### Docs
 
-- [ ] Add an entry **Either block** to `GLOSSARY.md`, next to **Bidirectional
+- [x] Add an entry **Either block** to `GLOSSARY.md`, next to **Bidirectional
   block**: "A block that holds one block of one of two block types. Its variant
   selects the type."
-- [ ] Update the `modules/` line of `docs/file-map.md` if it needs the new type.
-- [ ] Keep the version `0.53.0`. This ticket adds items and fixes a panic, and it
+- [x] Update the `modules/` line of `docs/file-map.md` if it needs the new type.
+- [x] Keep the version `0.53.0`. This ticket adds items and fixes a panic, and it
   breaks no API. Ticket 02 bumps the version.
 
 ### Tests: block contracts
 
 Seam "Block contracts" of `docs/agents/testing.md`.
 
-- [ ] In `src/block_contract/tests.rs`, run each contract on
+- [x] In `src/block_contract/tests.rs`, run each contract on
   `EitherBlockConfig::<RefBlockConfig, RefBlockConfig>::Left(RefBlockConfig::new(D_MODEL).with_reset_align(4))`
   and on `Right(RefBlockConfig::new(D_MODEL).with_reset_align(6))`. Use the
   tolerance of the other `RefBlock` runs of that file. The options are
@@ -147,60 +147,60 @@ Write a helper `mixed_stack(device)`. It builds the stack of the spec:
 
 The tests:
 
-- [ ] `fresh_caches_follow_the_real_layer_of_each_virtual_layer`. The variants of
+- [x] `fresh_caches_follow_the_real_layer_of_each_virtual_layer`. The variants of
   `mixed_stack().fresh_caches(2, &device)` are `[L, L, R, L, L, L, R]`. Before
   the fix, each cache is `Left`.
-- [ ] `a_mixed_stack_forward_equals_step_unrolled`. Start both runs from `None`
+- [x] `a_mixed_stack_forward_equals_step_unrolled`. Start both runs from `None`
   caches. Copy `layers_forward_equals_step_unrolled` of
   `src/reference/tests/layers.rs`. Compare the outputs and the caches.
-- [ ] `a_mixed_stack_splits_into_windows_through_the_caches`. A forward of 12
+- [x] `a_mixed_stack_splits_into_windows_through_the_caches`. A forward of 12
   positions equals a forward of 5 positions and then of 7 positions, through
   the caches.
-- [ ] `a_mixed_stack_primes_from_no_caches`. A stack with one `ClassLatent::Start`
+- [x] `a_mixed_stack_primes_from_no_caches`. A stack with one `ClassLatent::Start`
   primes from `None`. Then a step gives the output of a forward over the
   sequence with that latent.
-- [ ] `the_reset_alignment_of_a_stack_is_the_lcm_of_its_layers`.
+- [x] `the_reset_alignment_of_a_stack_is_the_lcm_of_its_layers`.
   `mixed_stack().reset_align(&((), ()))` is `Some(12)`. The maximum (6) and the
   product (24) are wrong.
-- [ ] `a_mixed_stack_forward_packed_equals_each_segment_alone`. Use starts that
+- [x] `a_mixed_stack_forward_packed_equals_each_segment_alone`. Use starts that
   are multiples of 12, for example `[[0, 12], [0]]` over 24 positions. Copy
   `layers_forward_packed_equals_each_segment_alone` of
   `src/reference/tests/packed.rs`.
-- [ ] `a_stack_with_a_layer_without_packed_rows_has_no_reset_alignment`. Make
+- [x] `a_stack_with_a_layer_without_packed_rows_has_no_reset_alignment`. Make
   `HorizonSwitchBlock` of `src/reference/tests/horizon_refusal.rs` visible to
   `either.rs`. It is a causal block with the default `reset_align` (`None`).
   Build a `Layers<EitherBlock<RefBlock, HorizonSwitchBlock>>` with one real layer
   of each. `reset_align` gives `None`, and `forward_packed` panics with "takes no
   packed rows". Use `panic_text` of `crate::utils::test_helpers`.
-- [ ] `a_mixed_stack_refuses_a_horizon_when_one_block_refuses_it`. The same stack
+- [x] `a_mixed_stack_refuses_a_horizon_when_one_block_refuses_it`. The same stack
   with `takes_grad_horizon: false` and `grad_horizon` set after the build panics
   at `forward`.
-- [ ] `a_cache_of_the_other_variant_panics`. A `Left` block gets an
+- [x] `a_cache_of_the_other_variant_panics`. A `Left` block gets an
   `EitherCache::Right`: `block_forward` panics with "does not match the variant".
-- [ ] `either_caches_of_two_variants_do_not_zip`. `zip_tensors` of a `Left` cache
+- [x] `either_caches_of_two_variants_do_not_zip`. `zip_tensors` of a `Left` cache
   and a `Right` cache panics with "differ in variant".
-- [ ] `the_variant_is_a_segment_of_each_parameter_path`. The parameter paths of
+- [x] `the_variant_is_a_segment_of_each_parameter_path`. The parameter paths of
   `mixed_stack()` hold `real_layers.0.block.Left.in_proj.weight` and
   `real_layers.2.block.Right.in_proj.weight`. Read them with a
   `ModuleVisitor` that records the path, or with `float_params` of
   `crate::optim::report` under the feature `optim`.
-- [ ] `a_mixed_stack_record_round_trip_keeps_the_stack`. Copy
+- [x] `a_mixed_stack_record_round_trip_keeps_the_stack`. Copy
   `a_latent_network_record_round_trip_keeps_the_network` of
   `src/reference/tests/layers.rs`. The output after the round trip equals the
   output before it.
 
 ### Close
 
-- [ ] Add `src/reference/tests/either.rs` to the row "Containers with `RefBlock`"
+- [x] Add `src/reference/tests/either.rs` to the row "Containers with `RefBlock`"
   of `docs/agents/testing.md`.
-- [ ] Do a mutation run for each new test that did not fail first. Record each
+- [x] Do a mutation run for each new test that did not fail first. Record each
   result under `## Comments`. Include these breaks:
   - `fresh_caches` reads `real_layers[0]` again,
   - `Layers::reset_align` gives the maximum, not the least common multiple,
   - `Layers::reset_align` skips a `None`,
   - `EitherBlock::block_forward` reads `options.0` for a `Right` block.
-- [ ] Run `cargo test --lib --features examples-common -- --test-threads=1`.
-- [ ] The complete check passes: `./scripts/check.sh`.
+- [x] Run `cargo test --lib --features examples-common -- --test-threads=1`.
+- [x] The complete check passes: `./scripts/check.sh`.
 
 ## Context
 
@@ -313,3 +313,98 @@ These rules come from `docs/burn/config-semantics.md`.
   contracts".
 
 ## Comments
+
+### Step 1: the compile check
+
+The derive of `EitherBlock<A: Module, B: Module>` compiles on Burn 0.22.1. A
+function that calls `Module::valid` and `Module::visit` on a
+`Layers<EitherBlock<RefBlock, RefBlock>>` also compiles. So the ticket goes on,
+and the item "If the derive does not compile, stop" does not apply.
+
+### Test result
+
+- `cargo test --lib --features examples-common -- --test-threads=1`: 366 passed,
+  0 failed, 4 ignored.
+- `./scripts/check.sh`: exit 0. The first run found 4 hard STE violations in the
+  new prose. The second run passed after the fix.
+- `cargo check --all-targets --features examples-common` and
+  `cargo doc --no-deps` give no warnings.
+
+Tests that failed first, before the change that they check:
+
+- `fresh_caches_follow_the_real_layer_of_each_virtual_layer`: the variants were
+  `[L, L, L, L, L, L, L]`.
+- `a_mixed_stack_forward_equals_step_unrolled`,
+  `a_mixed_stack_splits_into_windows_through_the_caches` and
+  `a_mixed_stack_primes_from_no_caches`: each one panicked with "the cache
+  variant does not match the variant of the block".
+- `a_stack_with_a_layer_without_packed_rows_has_no_reset_alignment`: the panic
+  came from the default `block_forward_packed` and named no layer. The test
+  asks for "real layer 1 takes no packed rows".
+- `the_reset_alignment_of_a_stack_is_the_lcm_of_its_layers`: it did not compile
+  (no `Layers::reset_align`). The mutation runs below also check it.
+
+### Mutation result
+
+Each run is `cargo test --lib --features examples-common -- --test-threads=1`
+with the filter `either`. Each mutation is undone, and a search for each break
+finds nothing.
+
+- **M1. `fresh_caches` reads `real_layers[0]` again.** 6 tests fail:
+  `fresh_caches_follow_the_real_layer_of_each_virtual_layer`,
+  `a_mixed_stack_forward_equals_step_unrolled`,
+  `a_mixed_stack_splits_into_windows_through_the_caches`,
+  `a_mixed_stack_primes_from_no_caches`,
+  `a_mixed_stack_forward_packed_equals_each_segment_alone` and
+  `a_mixed_stack_record_round_trip_keeps_the_stack`.
+- **M2. `Layers::reset_align` gives the maximum.** It gives `Some(6)`.
+  `the_reset_alignment_of_a_stack_is_the_lcm_of_its_layers` fails.
+- **M3. `Layers::reset_align` skips a `None`** (`unwrap_or(1)`).
+  `a_stack_with_a_layer_without_packed_rows_has_no_reset_alignment` fails.
+- **M4. `EitherBlock::block_forward` reads `options.0` for a `Right` block.**
+  The compiler rejects it (E0308: expected `<B as Block>::Options`, found
+  `<A as Block>::Options`). The generic impl cannot give the options of one
+  variant to the other variant.
+- **M5. The packed forward of a `Right` block ignores its resets and its
+  origin** (a plain `block_forward`). `either_blocks_keep_every_contract`
+  fails in `packed_segments_equal_each_segment_alone` on the `Right` setting.
+  `a_mixed_stack_forward_packed_equals_each_segment_alone` also fails.
+- **M6. The traversal of a `Left` cache skips its tensors.**
+  `either_blocks_keep_every_contract` fails in
+  `padded_rows_equal_each_row_alone`, from a warm cache.
+- **M7. `takes_grad_horizon` of a `Right` block always gives `true`.**
+  `a_mixed_stack_refuses_a_horizon_when_one_block_refuses_it` fails.
+- **M8. `EitherBlock::reset_align` of a `Right` block gives 1.** The stack
+  gives `Some(4)`. `the_reset_alignment_of_a_stack_is_the_lcm_of_its_layers`
+  fails.
+- **M9. The two variant panics lose their messages.**
+  `a_cache_of_the_other_variant_panics` and
+  `either_caches_of_two_variants_do_not_zip` fail.
+- **M10. The test helper keeps real layers 2 and 3 in the `Left` variant.**
+  The parameter paths come from the derive of Burn, so no code of this ticket
+  makes them. `the_variant_is_a_segment_of_each_parameter_path` fails, and so
+  do the fresh-cache and the reset-alignment tests.
+- **M11. The record test loads the record of the mixed stack into a stack whose
+  real layers are all `Left`.** `a_mixed_stack_record_round_trip_keeps_the_stack`
+  fails: Burn reports the `Left` tensors of real layers 2 and 3 as missing.
+
+### Decisions
+
+- `Layers::forward_packed` checks the reset alignment of each real layer
+  through a private `real_reset_aligns`, which `Layers::reset_align` also reads.
+  So the message can name the first real layer that gives `None`.
+- The test of a layer without packed rows asks for "real layer 1 takes no
+  packed rows", not only "takes no packed rows". The default
+  `block_forward_packed` also says "takes no packed rows", so the shorter text
+  passes without the new assert.
+- `step_unrolled_with_caches` of `src/reference/tests/mod.rs` is generic over
+  the causal block, so `either.rs` uses it. `packed_segments` and `segment_of`
+  of `packed.rs`, and `HorizonSwitchBlock`, its config and `refusing_config` of
+  `horizon_refusal.rs`, are `pub(super)`.
+- The packed test also crosses the cuts of a `GradHorizon::Mask`, as the test
+  that it copies does.
+- `docs/file-map.md` does not change: the name `either.rs` states what it
+  holds, and the `modules/` line lists only the items of `mod.rs`.
+- The header of `src/lib.rs` names `EitherBlock<A, B>` beside `BidiBlock<M>`.
+  The prelude does not change.
+- The version stays `0.53.0`.

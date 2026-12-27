@@ -297,6 +297,10 @@ passes, a straight pass and a reversed pass. It merges their outputs. It is
 not a causal block.
 _Avoid_: bidirectional pair, bidirectional layer
 
+**Either block**:
+A block that holds one block of one of two block types. Its variant selects
+the type.
+
 **Inner block**:
 A block that a bidirectional block runs in a pass. Each pass has its own inner
 block, or both passes share one.

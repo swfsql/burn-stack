@@ -224,11 +224,20 @@ where
     }
 
     /// The fresh caches that [`Self::forward`], [`Self::step`] and
-    /// [`Self::prime`] start from when they get `None`: one
-    /// [`Block::fresh_cache`] for each virtual layer, for `batch` rows on
-    /// `device`.
+    /// [`Self::prime`] start from when they get `None`, for `batch` rows on
+    /// `device`. Virtual layer `i` gets the [`Block::fresh_cache`] of its own
+    /// real layer. So in a stack of real layers of different blocks, each
+    /// virtual layer gets the cache of its block.
+    ///
+    /// The block of each real layer is that of its first application. The
+    /// tensors of an untied block hold the copy of each application, and this
+    /// view holds one copy. The call runs `fresh_cache` once for each virtual
+    /// layer, so each virtual layer has its own buffers.
     pub fn fresh_caches(&self, batch: usize, device: &Device) -> Vec<M::Cache> {
-        fresh_caches_for(&self.real_layers[0], self.n_virtual_count(), batch, device)
+        let views: Vec<_> = self.real_layers.iter().map(|layer| layer.application(0)).collect();
+        (0..self.n_virtual_count())
+            .map(|i| views[self.real_idx(i)].block.fresh_cache(batch, device))
+            .collect()
     }
 
     /// The real layer of the virtual layer `virtual_idx`, under the layer
@@ -479,6 +488,27 @@ impl<M: CausalBlock> Layers<M>
 where
     M::Options: Clone,
 {
+    /// The reset alignment of the stack for `options`: a reset in a packed
+    /// row must be a multiple of this value. Give it to
+    /// [`Packed::from_starts`].
+    ///
+    /// Each layer accepts a reset only at a multiple of the
+    /// [`CausalBlock::reset_align`] of its block. So the value of the stack is
+    /// the least common multiple of the values of its real layers. `None`
+    /// means that the stack takes no packed rows: a real layer gives `None`.
+    /// The block of each real layer is that of its first application.
+    pub fn reset_align(&self, options: &M::Options) -> Option<usize> {
+        self.real_reset_aligns(options)
+            .into_iter()
+            .try_fold(1, |stack, layer| Some(lcm(stack, layer?)))
+    }
+
+    /// The [`CausalBlock::reset_align`] of each real layer, from the block of
+    /// its first application.
+    fn real_reset_aligns(&self, options: &M::Options) -> Vec<Option<usize>> {
+        self.real_layers.iter().map(|layer| layer.application(0).block.reset_align(options)).collect()
+    }
+
     /// [`Self::forward`] over packed rows (see [`crate::utils::packing`]). At
     /// each reset of `packed` in row `b`, each virtual layer starts again from
     /// row `b` of its origin. The positions before the first reset of a row
@@ -503,6 +533,11 @@ where
     /// segment, in place of the input tokens. So the output has the shape of
     /// `x`. Every class latent of the stack must be a `Start`, and `packed`
     /// must give each segment one opening slot per class latent.
+    ///
+    /// Each real layer must take packed rows: [`Self::reset_align`] is `Some`.
+    /// The call panics before its loop when a real layer gives `None`, and the
+    /// message names the first such layer. Each start of `packed` must be a
+    /// multiple of [`Self::reset_align`].
     pub fn forward_packed(
         &self,
         x: Tensor<3>,
@@ -511,6 +546,9 @@ where
         options: M::Options,
         packed: &Packed,
     ) -> (Tensor<3>, Vec<M::Cache>) {
+        if let Some(r) = self.real_reset_aligns(&options).iter().position(Option::is_none) {
+            panic!("real layer {r} takes no packed rows (its reset_align is None)");
+        }
         assert!(
             self.only_start_latents(),
             "a packed stack takes only `Start` class latents"
@@ -892,18 +930,20 @@ impl<M: Block> Layers<M> {
     }
 }
 
-/// The fresh caches of a stack of `n` slots: one [`Block::fresh_cache`] call for
-/// each slot, so each slot has its own buffers. The block is that of the
-/// first application of `layer`. The tensors of an untied block hold the copy
-/// of every application, and this view holds one copy.
-fn fresh_caches_for<M: Block>(
-    layer: &Layer<M>,
-    n: usize,
-    batch: usize,
-    device: &Device,
-) -> Vec<M::Cache> {
-    let layer = layer.application(0);
-    (0..n).map(|_| layer.block.fresh_cache(batch, device)).collect()
+/// The greatest common divisor of `a` and `b`. `gcd(a, 0)` is `a`.
+fn gcd(a: usize, b: usize) -> usize {
+    match b {
+        0 => a,
+        _ => gcd(b, a % b),
+    }
+}
+
+/// The least common multiple of `a` and `b`. It is `0` when `a` or `b` is `0`.
+fn lcm(a: usize, b: usize) -> usize {
+    match gcd(a, b) {
+        0 => 0,
+        d => a / d * b,
+    }
 }
 
 /// The [`Applications`] of a stack of `n_real_layers` under this optional

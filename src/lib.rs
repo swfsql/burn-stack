@@ -41,8 +41,9 @@
 //! Layers<M>         a stack of N virtual layers over R real layers
 //! Layer<M>          Pre-LN sub-blocks: Block(RMSNorm(x)), then the optional
 //!                   SwiGLU MLP over norm2. Layers owns the outer residual
-//! M: Block          the block of a family, supplied by the caller, or a
-//!                   BidiBlock<M> of such blocks
+//! M: Block          the block of a family, supplied by the caller, a
+//!                   BidiBlock<M> of such blocks, or an EitherBlock<A, B>
+//!                   that holds a block of one of two types
 //! ```
 //!
 //! ## Three calls

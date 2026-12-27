@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::modules::bidi::{BidiBlockConfig, OutputMergeConfig};
+use crate::modules::EitherBlockConfig;
 use crate::reference::{RefBlock, RefBlockConfig, RefCache, RefUntied};
 use burn::config::Config;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -54,6 +55,43 @@ fn bidi_blocks_keep_the_contracts_on_block() {
         muon_projections_name_existing_rank_2_weights(&config, (), TOL);
         #[cfg(feature = "optim")]
         muon_projections_select_only_weights_of_the_block(&config, (), TOL);
+    }
+}
+
+/// The [`EitherBlockConfig`] settings over [`RefBlock`] that each contract
+/// runs on: one of each variant, with different reset alignments.
+fn either_configs() -> Vec<EitherBlockConfig<RefBlockConfig, RefBlockConfig>> {
+    vec![
+        EitherBlockConfig::Left(RefBlockConfig::new(D_MODEL).with_reset_align(4)),
+        EitherBlockConfig::Right(RefBlockConfig::new(D_MODEL).with_reset_align(6)),
+    ]
+}
+
+/// An either block keeps each contract of both groups in each variant. Each
+/// variant reads its own half of the options.
+#[test]
+fn either_blocks_keep_every_contract() {
+    for config in either_configs() {
+        // The contracts on `Block`.
+        padded_rows_equal_each_row_alone(&config, ((), ()), TOL);
+        record_round_trip_keeps_the_block(&config, ((), ()), TOL);
+        json_round_trip_keeps_the_config(&config, ((), ()), TOL);
+        cache_traversal_moves_every_field(&config, ((), ()), TOL);
+        untied_stack_equals_the_stack_of_its_application_views(&config, ((), ()), TOL);
+        cut_keeps_the_outputs_and_the_caches(&config, ((), ()), TOL);
+        #[cfg(feature = "optim")]
+        muon_projections_name_existing_rank_2_weights(&config, ((), ()), TOL);
+        #[cfg(feature = "optim")]
+        muon_projections_select_only_weights_of_the_block(&config, ((), ()), TOL);
+        // The contracts on `CausalBlock`.
+        forward_equals_step_unrolled(&config, ((), ()), TOL);
+        forward_splits_into_windows_through_the_cache(&config, ((), ()), TOL);
+        packed_segments_equal_each_segment_alone(&config, ((), ()), TOL);
+        record_round_trip_keeps_the_block_in_the_step(&config, ((), ()), TOL);
+        json_round_trip_keeps_the_config_in_the_step(&config, ((), ()), TOL);
+        cache_traversal_moves_every_field_in_the_step(&config, ((), ()), TOL);
+        untied_stack_equals_the_stack_of_its_application_views_in_the_step(&config, ((), ()), TOL);
+        cut_keeps_the_outputs_and_the_caches_in_the_step(&config, ((), ()), TOL);
     }
 }
 

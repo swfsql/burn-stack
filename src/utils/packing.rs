@@ -22,8 +22,15 @@
 //! [`Packed::from_starts`] checks each start. The positions after the last
 //! segment of a row are free. They reach only the returned cache.
 //!
+//! A layer stack accepts a reset only at a multiple of the alignment of each
+//! of its layers. So a caller of a stack gives [`Layers::reset_align`], the
+//! least common multiple of the values of its real layers, to
+//! [`Packed::from_starts`]. A stack whose `reset_align` is `None` takes no
+//! packed rows.
+//!
 //! [`CausalBlock::block_forward_packed`]: crate::modules::CausalBlock::block_forward_packed
 //! [`CausalBlock::reset_align`]: crate::modules::CausalBlock::reset_align
+//! [`Layers::reset_align`]: crate::modules::Layers::reset_align
 
 use burn::prelude::*;
 
@@ -47,7 +54,8 @@ impl Packed {
     /// The layout of a batch whose rows have `sequence` positions each.
     /// `starts[b]` holds the first position of each segment of row `b`, and
     /// each segment opens with `lead` slots. `align` is the reset alignment
-    /// of the block (see [`CausalBlock::reset_align`]).
+    /// of the block (see [`CausalBlock::reset_align`]), or of the layer stack
+    /// (see [`Layers::reset_align`]).
     ///
     /// # Panics
     /// - If a start is not a multiple of `align`.
@@ -56,6 +64,7 @@ impl Packed {
     ///   of the row.
     ///
     /// [`CausalBlock::reset_align`]: crate::modules::CausalBlock::reset_align
+    /// [`Layers::reset_align`]: crate::modules::Layers::reset_align
     pub fn from_starts(
         starts: &[Vec<usize>],
         align: usize,

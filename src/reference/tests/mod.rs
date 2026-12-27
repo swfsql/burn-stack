@@ -25,6 +25,11 @@
 //!   and its ignored residuals,
 //! - `class.rs`: class-marker placement in a forward, in a step and in a
 //!   prime,
+//! - `either.rs`: a mixed stack of either blocks. It holds the fresh cache
+//!   of each virtual layer, forward/step parity, windows, the prime, the
+//!   reset alignment and packed rows of the stack. It also holds the
+//!   horizon refusal, the variant checks, the parameter paths and the
+//!   record,
 //! - `untied.rs`: the untied copies of a parameter,
 //! - `packed.rs`: packed rows against each segment alone, in the outputs and
 //!   in the gradients, the origins and their gradients, and the checks of
@@ -52,6 +57,7 @@ use crate::utils::test_helpers::test_device;
 mod bidi;
 mod cache;
 mod class;
+mod either;
 mod forward_only;
 mod grad_horizon;
 mod horizon_refusal;
@@ -92,8 +98,12 @@ fn step_unrolled(layers: &Layers<RefBlock>, x: Tensor<3>) -> Tensor<3> {
     step_unrolled_with_caches(layers, x).0
 }
 
-/// [`step_unrolled`], with the final caches of the last step.
-fn step_unrolled_with_caches(layers: &Layers<RefBlock>, x: Tensor<3>) -> (Tensor<3>, Vec<RefCache>) {
+/// [`step_unrolled`] over a stack of any causal block, with the final caches
+/// of the last step.
+fn step_unrolled_with_caches<M: CausalBlock>(layers: &Layers<M>, x: Tensor<3>) -> (Tensor<3>, Vec<M::Cache>)
+where
+    M::Options: Clone,
+{
     let [_batch, sequence, _d_model] = x.dims();
     let mut caches = None;
     let mut ys = Vec::with_capacity(sequence);

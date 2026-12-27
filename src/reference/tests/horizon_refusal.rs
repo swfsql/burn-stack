@@ -16,9 +16,11 @@ use burn::config::Config;
 /// ops, so only the rounding can differ.
 const ROUNDING_TOL: f32 = 1e-6;
 
-/// A [`RefBlock`] that states whether it takes a gradient horizon.
+/// A [`RefBlock`] that states whether it takes a gradient horizon. It is a
+/// causal block with the default [`CausalBlock::reset_align`] (`None`), so it
+/// takes no packed rows. `either.rs` puts it in a mixed stack.
 #[derive(Module, Debug)]
-struct HorizonSwitchBlock {
+pub(super) struct HorizonSwitchBlock {
     inner: RefBlock,
     /// The answer of [`Block::takes_grad_horizon`].
     #[module(skip)]
@@ -60,7 +62,7 @@ impl CausalBlock for HorizonSwitchBlock {
 
 /// Config for [`HorizonSwitchBlock`].
 #[derive(Config, Debug)]
-struct HorizonSwitchBlockConfig {
+pub(super) struct HorizonSwitchBlockConfig {
     inner: RefBlockConfig,
     #[config(default = true)]
     takes_grad_horizon: bool,
@@ -87,7 +89,7 @@ impl BlockConfig for HorizonSwitchBlockConfig {
 }
 
 /// The config of a block that takes no gradient horizon.
-fn refusing_config() -> HorizonSwitchBlockConfig {
+pub(super) fn refusing_config() -> HorizonSwitchBlockConfig {
     HorizonSwitchBlockConfig::new(block_config()).with_takes_grad_horizon(false)
 }
 
