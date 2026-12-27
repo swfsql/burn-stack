@@ -967,17 +967,68 @@ fn stack_applications(
     }
 }
 
+/// The block config of real layer `real` in `blocks`: `blocks[0]` when the
+/// list has one config, and `blocks[real]` if not.
+pub(crate) fn block_of<C>(blocks: &[C], real: usize) -> &C {
+    match blocks {
+        [one] => one,
+        _ => &blocks[real],
+    }
+}
+
+/// Panic unless `blocks` holds 1 config or one config for each of the
+/// `n_real_layers` real layers.
+pub(crate) fn assert_block_count(n_blocks: usize, n_real_layers: usize) {
+    assert!(
+        n_blocks == 1 || n_blocks == n_real_layers,
+        "the stack has {n_real_layers} real layers, but {n_blocks} block configs. \
+         Give 1 block config, or 1 block config for each real layer.",
+    );
+}
+
+/// Whether real layer `real` has the feed-forward: `has_mlp` is `true`, and
+/// `mlp_layers` is `None` or `mlp_layers[real]` is `true`.
+pub(crate) fn real_layer_has_mlp(has_mlp: bool, mlp_layers: Option<&[bool]>, real: usize) -> bool {
+    has_mlp && mlp_layers.is_none_or(|mask| mask[real])
+}
+
+/// Panic unless the feed-forward mask `mlp_layers` fits the stack: it needs a
+/// feed-forward config (`has_mlp`), and one flag for each real layer.
+pub(crate) fn assert_mlp_layers_fit(has_mlp: bool, mlp_layers: Option<&[bool]>, n_real_layers: usize) {
+    let Some(mask) = mlp_layers else {
+        return;
+    };
+    assert!(
+        has_mlp,
+        "mlp_layers selects the real layers with a feed-forward, but mlp is None. \
+         Set mlp, or set mlp_layers to None.",
+    );
+    assert_eq!(
+        mask.len(),
+        n_real_layers,
+        "mlp_layers needs one flag for each real layer: it has {} flags for {n_real_layers} real layers",
+        mask.len(),
+    );
+}
+
 /// Plain (non-serde) factory for [`Layers`]. The serializable config of a
 /// consumer is a shape plus a block (ADR-0007), and
 /// [`NetworkShape::layers`](crate::modules::NetworkShape::layers) makes this
 /// builder from that pair.
+///
+/// The builder holds one block config for the whole stack ([`Self::new`]), or
+/// one block config for each real layer ([`Self::per_layer`]). With an
+/// [`EitherBlockConfig`](crate::modules::EitherBlockConfig), one list makes a
+/// stack of real layers of two block types. Each config must give the same
+/// `d_model`.
 pub struct LayersBuilder<C> {
     /// Number of real (weight-bearing) layers.
     pub n_real_layers: usize,
     /// Optional layer schedule `(n_virtual_layers, schedule)`.
     pub n_virtual_layers: Option<(usize, Schedule)>,
-    /// Shared block config.
-    pub block: C,
+    /// The block configs: 1 config for each real layer, or 1 config that
+    /// builds each real layer (see [`Self::block`]).
+    pub blocks: Vec<C>,
     /// Zero the first virtual layer's residual.
     pub ignore_first_residual: bool,
     /// Zero the last virtual layer's residual.
@@ -990,30 +1041,89 @@ pub struct LayersBuilder<C> {
     /// and residual (`d_intermediate > 0` in the reference configs). `None` ⇒
     /// each layer has only its block.
     pub mlp: Option<GatedMlpConfig>,
+    /// The feed-forward mask: one flag for each real layer. Real layer `i`
+    /// has the feed-forward [`Self::mlp`] when `mlp` is `Some` and this mask
+    /// is `None` or `mlp_layers[i]` is `true`. A mask needs `mlp`.
+    pub mlp_layers: Option<Vec<bool>>,
     /// The gradient horizon: back-propagate only some of the virtual layers
     /// (see [`Layers::grad_horizon`]). `None` ⇒ track the whole stack.
     pub grad_horizon: Option<GradHorizon>,
     /// The parameters of the layer itself that it holds once per application,
     /// not tied (see [`Layer::application`]). The block config names those of
-    /// the block.
+    /// the block. [`LayerUntied::Norm2`] unties the pre-norm of each real
+    /// layer that has a feed-forward, and the build skips it for the other
+    /// real layers. It panics when no real layer has a feed-forward.
     pub untied: Vec<LayerUntied>,
 }
 
 impl<C: BlockConfig> LayersBuilder<C> {
     /// Builder with no layer schedule, no class latents, residuals enabled.
+    /// The build uses `block` for each of the `n_real_layers` real layers.
     pub fn new(n_real_layers: usize, block: C) -> Self {
         Self {
             n_real_layers,
             n_virtual_layers: None,
-            block,
+            blocks: vec![block],
             ignore_first_residual: false,
             ignore_last_residual: false,
             class_latents: Vec::new(),
             residuals: ResidualsConfig::Standard,
             mlp: None,
+            mlp_layers: None,
             grad_horizon: None,
             untied: Vec::new(),
         }
+    }
+
+    /// Builder with one block config for each real layer, and the other
+    /// defaults of [`Self::new`]. It sets `n_real_layers = blocks.len()`.
+    ///
+    /// # Panics
+    /// If `blocks` is empty.
+    pub fn per_layer(blocks: Vec<C>) -> Self {
+        let mut blocks = blocks.into_iter();
+        let first = blocks.next().expect("LayersBuilder::per_layer needs at least one block config");
+        let mut builder = Self::new(1 + blocks.len(), first);
+        builder.blocks.extend(blocks);
+        builder
+    }
+
+    /// The block config of real layer `real`: `blocks[0]` when the list has
+    /// one config, and `blocks[real]` if not.
+    pub fn block(&self, real: usize) -> &C {
+        block_of(&self.blocks, real)
+    }
+
+    /// The `d_model` of the stack: the width that each block config gives.
+    ///
+    /// # Panics
+    /// If two configs give different `d_model` values. The message names both
+    /// real layers and both widths.
+    pub fn d_model(&self) -> usize {
+        let d_model = self.blocks[0].d_model();
+        for (real, block) in self.blocks.iter().enumerate().skip(1) {
+            let other = block.d_model();
+            assert_eq!(
+                other, d_model,
+                "real layer 0 has d_model {d_model}, but real layer {real} has d_model {other}. \
+                 Each block config of a stack must give the same d_model.",
+            );
+        }
+        d_model
+    }
+
+    /// Whether real layer `real` has the feed-forward (see
+    /// [`Self::mlp_layers`]).
+    fn has_mlp(&self, real: usize) -> bool {
+        real_layer_has_mlp(self.mlp.is_some(), self.mlp_layers.as_deref(), real)
+    }
+
+    /// Set the feed-forward mask: one flag for each real layer (see
+    /// [`Self::mlp_layers`]). `None` gives the feed-forward to each real
+    /// layer.
+    pub fn with_mlp_layers(mut self, mlp_layers: Option<Vec<bool>>) -> Self {
+        self.mlp_layers = mlp_layers;
+        self
     }
 
     /// Hold these layer parameters once per application (see
@@ -1030,8 +1140,9 @@ impl<C: BlockConfig> LayersBuilder<C> {
         self
     }
 
-    /// Add a SwiGLU feed-forward sub-block after the block of each layer (see
-    /// [`Layer`]). `None` keeps only the block in each layer.
+    /// Add a SwiGLU feed-forward sub-block after the block of each layer that
+    /// [`Self::mlp_layers`] selects (see [`Layer`]). `None` keeps only the
+    /// block in each layer.
     pub fn with_mlp(mut self, mlp: Option<GatedMlpConfig>) -> Self {
         self.mlp = mlp;
         self
@@ -1069,26 +1180,47 @@ impl<C: BlockConfig> LayersBuilder<C> {
 
     /// Allocate and initialise the stack on `device`.
     ///
-    /// Panics when [`Self::grad_horizon`] is `Some` and a block of the stack
-    /// does not take one ([`Block::takes_grad_horizon`]).
+    /// # Panics
+    /// - If [`Self::blocks`] holds neither 1 config nor 1 config for each
+    ///   real layer.
+    /// - If two configs give different `d_model` values ([`Self::d_model`]).
+    /// - If a [`Schedule::Custom`] vector does not have one index for each
+    ///   virtual layer, or holds an index that is not less than
+    ///   [`Self::n_real_layers`].
+    /// - If [`Self::grad_horizon`] is `Some` and a block of the stack does not
+    ///   take one ([`Block::takes_grad_horizon`]).
     pub fn init(&self, device: &Device) -> Layers<C::Block> {
-        let d_model = self.block.d_model();
+        assert_block_count(self.blocks.len(), self.n_real_layers);
+        let d_model = self.d_model();
         let n_virtual = self
             .n_virtual_layers
             .as_ref()
             .map(|(l, _)| *l)
             .unwrap_or(self.n_real_layers);
+        assert_mlp_layers_fit(self.mlp.is_some(), self.mlp_layers.as_deref(), self.n_real_layers);
+        if let Some((n, schedule)) = &self.n_virtual_layers {
+            schedule.assert_fits(*n, self.n_real_layers);
+        }
+        // `Norm2` unties the pre-norm of each feed-forward. A real layer with
+        // no feed-forward gets the list without it. When no real layer has a
+        // feed-forward, each layer gets the full list, and `Layer::init`
+        // panics on it.
+        let any_mlp = (0..self.n_real_layers).any(|real| self.has_mlp(real));
+        let untied_no_norm2: Vec<LayerUntied> =
+            self.untied.iter().copied().filter(|part| *part != LayerUntied::Norm2).collect();
         // Each real layer holds its untied copies for as many applications as
         // the layer schedule gives it.
         let real_layers = stack_applications(&self.n_virtual_layers, self.n_real_layers)
             .count
             .into_iter()
-            .map(|n_applications| {
+            .enumerate()
+            .map(|(real, n_applications)| {
+                let has_mlp = self.has_mlp(real);
                 Layer::init(
-                    self.block.init_block(device),
+                    self.block(real).init_block(device),
                     d_model,
-                    self.mlp.as_ref(),
-                    &self.untied,
+                    self.mlp.as_ref().filter(|_| has_mlp),
+                    if has_mlp || !any_mlp { &self.untied } else { &untied_no_norm2 },
                     n_applications,
                     device,
                 )

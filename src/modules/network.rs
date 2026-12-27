@@ -276,7 +276,7 @@ pub struct LatentNetworkBuilder<C> {
 impl<C: BlockConfig> LatentNetworkBuilder<C> {
     /// Allocate and initialise the network on `device`.
     pub fn init(&self, device: &Device) -> LatentNetwork<C::Block> {
-        let d_model = self.layers.block.d_model();
+        let d_model = self.layers.d_model();
         LatentNetwork {
             in_proj: LinearConfig::new(self.input_size, d_model)
                 .with_bias(true)
@@ -503,7 +503,7 @@ pub struct VocabNetworkBuilder<C> {
 impl<C: BlockConfig> VocabNetworkBuilder<C> {
     /// Allocate and initialise the network on `device`.
     pub fn init(&self, device: &Device) -> VocabNetwork<C::Block> {
-        let d_model = self.layers.block.d_model();
+        let d_model = self.layers.d_model();
         let padded_vocab = padded_vocab(self.vocab_size, self.pad_vocab_size_multiple);
         let lm_head = if self.missing_lm_head {
             None

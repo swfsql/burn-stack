@@ -9,7 +9,7 @@ use super::*;
 fn untied_builder() -> LayersBuilder<RefBlockConfig> {
     LayersBuilder {
         n_virtual_layers: Some((5, Schedule::Cyclic)),
-        block: block_config().with_untied(vec![RefUntied::Decay, RefUntied::GateProj]),
+        blocks: vec![block_config().with_untied(vec![RefUntied::Decay, RefUntied::GateProj])],
         mlp: Some(GatedMlpConfig::new(D_MODEL, D_MODEL * 2)),
         untied: vec![LayerUntied::Norm, LayerUntied::Norm2],
         ..layers_builder(2)

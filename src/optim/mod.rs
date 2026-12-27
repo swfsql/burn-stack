@@ -170,10 +170,13 @@ impl From<Sgd> for Fallback {
 /// ([`NetworkShape::muon_plan`], through [`Self::with_mlp`]). The specs match
 /// as path substrings, so the plan is independent of the network topology.
 /// They cover a plain stack, a virtual-layer stack, and a bidirectional stack
-/// alike.
+/// alike. A stack with one block config for each real layer scopes the specs
+/// of each real layer to that layer ([`NetworkShape::muon_plan_of`], through
+/// [`Self::within`]).
 ///
 /// [`BlockConfig::muon_projections`]: crate::modules::BlockConfig::muon_projections
 /// [`NetworkShape::muon_plan`]: crate::modules::NetworkShape::muon_plan
+/// [`NetworkShape::muon_plan_of`]: crate::modules::NetworkShape::muon_plan_of
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MuonPlan {
     /// The fused projections (and the plain weights) that Muon can update.

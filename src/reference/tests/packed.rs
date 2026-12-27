@@ -79,7 +79,7 @@ pub(super) fn segment_of(tensor: Tensor<3>, b: usize, start: usize, end: usize) 
 fn layer_forward_packed_equals_each_segment_alone() {
     let device = test_device();
     let layers = LayersBuilder {
-        block: block_config().with_reset_align(3),
+        blocks: vec![block_config().with_reset_align(3)],
         mlp: Some(GatedMlpConfig::new(D_MODEL, D_MODEL * 2)),
         ..layers_builder(1)
     }
@@ -111,7 +111,7 @@ fn layers_forward_packed_equals_each_segment_alone() {
     let device = test_device().autodiff();
     let lead = 2;
     let layers = LayersBuilder {
-        block: block_config().with_reset_align(3),
+        blocks: vec![block_config().with_reset_align(3)],
         class_latents: vec![ClassLatent::Start; lead],
         grad_horizon: Some(GradHorizon::Mask(vec![true, false, true])),
         ..layers_builder(3)
@@ -165,7 +165,7 @@ fn a_packed_stack_starts_each_segment_from_the_origins() {
     let device = test_device().autodiff();
     let align = 3;
     let layers = LayersBuilder {
-        block: block_config().with_reset_align(align),
+        blocks: vec![block_config().with_reset_align(align)],
         ..layers_builder(2)
     }
     .init(&device);
@@ -204,7 +204,7 @@ fn a_packed_stack_starts_each_segment_from_the_origins() {
 fn the_origin_of_an_untracked_layer_gets_no_gradient() {
     let device = test_device().autodiff();
     let layers = LayersBuilder {
-        block: block_config().with_reset_align(3),
+        blocks: vec![block_config().with_reset_align(3)],
         grad_horizon: Some(GradHorizon::last(1, 2)),
         ..layers_builder(2)
     }
@@ -232,7 +232,7 @@ fn vocab_network_forward_packed_equals_each_segment_alone() {
         vocab_size: VOCAB as usize,
         pad_vocab_size_multiple: 1,
         layers: LayersBuilder {
-            block: block_config().with_reset_align(3),
+            blocks: vec![block_config().with_reset_align(3)],
             class_latents: vec![ClassLatent::Start; lead],
             ..layers_builder(2)
         },
@@ -323,7 +323,7 @@ fn a_packed_vocab_network_has_the_logits_and_gradients_of_each_segment_alone() {
             vocab_size: VOCAB,
             pad_vocab_size_multiple: 1,
             layers: LayersBuilder {
-                block: block_config().with_reset_align(align),
+                blocks: vec![block_config().with_reset_align(align)],
                 class_latents: vec![ClassLatent::Start; lead],
                 residuals,
                 ..layers_builder(2)

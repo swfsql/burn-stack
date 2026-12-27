@@ -17,21 +17,21 @@ to 0.54.0.
 
 ### `LayersBuilder`
 
-- [ ] Replace `pub block: C` with `pub blocks: Vec<C>`. Each other field stays.
-- [ ] `LayersBuilder::new(n_real_layers, block)` sets `blocks = vec![block]`. The
+- [x] Replace `pub block: C` with `pub blocks: Vec<C>`. Each other field stays.
+- [x] `LayersBuilder::new(n_real_layers, block)` sets `blocks = vec![block]`. The
   build uses that config for each real layer.
-- [ ] Add `LayersBuilder::per_layer(blocks: Vec<C>)`. It sets
+- [x] Add `LayersBuilder::per_layer(blocks: Vec<C>)`. It sets
   `n_real_layers = blocks.len()`, with the other defaults of `new`. It panics on
   an empty list.
-- [ ] Add `LayersBuilder::block(&self, real: usize) -> &C`. It gives `blocks[0]`
+- [x] Add `LayersBuilder::block(&self, real: usize) -> &C`. It gives `blocks[0]`
   when the list has one config, and `blocks[real]` if not.
-- [ ] Add `LayersBuilder::d_model(&self) -> usize`. It panics when two configs give
+- [x] Add `LayersBuilder::d_model(&self) -> usize`. It panics when two configs give
   different `d_model` values. The message names both real layers and both
   widths.
-- [ ] Add `pub mlp_layers: Option<Vec<bool>>` and `with_mlp_layers`. Real layer
+- [x] Add `pub mlp_layers: Option<Vec<bool>>` and `with_mlp_layers`. Real layer
   `i` has the feed-forward when `mlp` is `Some` and `mlp_layers` is `None` or
   `mlp_layers[i]` is `true`.
-- [ ] `LayersBuilder::init` panics with a clear message in each of these cases:
+- [x] `LayersBuilder::init` panics with a clear message in each of these cases:
   - the length of `blocks` is not 1 and not `n_real_layers`,
   - two configs give different `d_model` values,
   - `mlp_layers` is `Some` and `mlp` is `None`,
@@ -40,30 +40,30 @@ to 0.54.0.
     count,
   - an index of `Schedule::Custom` is not less than `n_real_layers`. The message
     names the virtual layer and the index.
-- [ ] A real layer that `Schedule::Custom` does not reach stays legal. The build
+- [x] A real layer that `Schedule::Custom` does not reach stays legal. The build
   still makes it once, as the test of `Applications` in
   `src/utils/schedule/tests.rs` states. Write this rule in the docs of
   `Schedule::Custom`. Its weights get no gradient.
-- [ ] `LayerUntied::Norm2` unties the second pre-norm of each real layer that has
+- [x] `LayerUntied::Norm2` unties the second pre-norm of each real layer that has
   a feed-forward. The build gives `Layer::init` the untied list without `Norm2`
   for a real layer with no feed-forward. A stack with `Norm2` and no
   feed-forward on any real layer still panics with the current message of
   `Layer::init`.
-- [ ] `LatentNetworkBuilder::init` and `VocabNetworkBuilder::init` read
+- [x] `LatentNetworkBuilder::init` and `VocabNetworkBuilder::init` read
   `self.layers.d_model()`.
 
 ### `NetworkShape`
 
-- [ ] Add `pub mlp_layers: Option<Vec<bool>>`, with `#[config(default = "None")]`
+- [x] Add `pub mlp_layers: Option<Vec<bool>>`, with `#[config(default = "None")]`
   as the other `Option` fields. An old JSON with no `mlp_layers` loads as `None`.
   `NetworkShape::layers` gives it to the builder.
-- [ ] Replace `residuals_per_layer()` with `residual_branches()`. It gives the sum
+- [x] Replace `residuals_per_layer()` with `residual_branches()`. It gives the sum
   over the virtual layers of 1, plus 1 when the real layer of that virtual layer
   has a feed-forward. Use `Schedule::real_idx` for the real layer.
-- [ ] `init_policy()` gives `residual_branches()` to
+- [x] `init_policy()` gives `residual_branches()` to
   `with_default_residual_depth`. `branches` in `src/modules/hnet/shape.rs` also
   reads `residual_branches()`.
-- [ ] Add the methods that take one config for each real layer. The methods that
+- [x] Add the methods that take one config for each real layer. The methods that
   take one config stay as they are.
 
   | Method | Gives |
@@ -74,18 +74,18 @@ to 0.54.0.
   | `LatentShape::build_of`, `LatentShape::init_of` | as `build` and `init` |
   | `VocabShape::build_of`, `VocabShape::init_of` | as `build` and `init` |
 
-- [ ] `muon_plan_of` builds the plan of each real layer `i`:
+- [x] `muon_plan_of` builds the plan of each real layer `i`:
   `MuonPlan::new(block_i.muon_projections())`, then `with_mlp` when real layer `i`
   has a feed-forward, then `.within(&format!("real_layers.{i}."))`. It joins the
   plans with `extend`. `block_i` is `blocks[0]` when the list has one config.
-- [ ] `muon_plan` (one config) does not change. A feed-forward mask needs no
+- [x] `muon_plan` (one config) does not change. A feed-forward mask needs no
   scope there, because all the feed-forwards have one width.
-- [ ] Update the module header of `src/modules/shape.rs`: the table of knobs, the
+- [x] Update the module header of `src/modules/shape.rs`: the table of knobs, the
   feed-forward mask and the per-layer methods.
 
 ### ADR and version
 
-- [ ] Write `docs/adr/0016-a-layer-stack-mixes-blocks-through-an-either-block.md`.
+- [x] Write `docs/adr/0016-a-layer-stack-mixes-blocks-through-an-either-block.md`.
   It records ticket 01 and this ticket. Use the reasons of the Context below, and
   give the options of **Rejected options** as its considered options. Its
   consequences:
@@ -95,7 +95,7 @@ to 0.54.0.
   - one block that refuses a horizon refuses it for the whole stack,
   - a stack takes packed rows only when each real layer takes them,
   - the per-layer lists of an H-Net are later work.
-- [ ] Bump the version to `0.54.0` in `Cargo.toml`.
+- [x] Bump the version to `0.54.0` in `Cargo.toml`.
 
 ### Tests
 
@@ -109,36 +109,36 @@ The stack of the spec: `LayersBuilder::per_layer` over
 `Schedule::Custom(vec![0, 1, 2, 0, 1, 0, 3])` over 7 virtual layers. `a` and `b`
 are `RefBlockConfig`s with `reset_align` 4 and 6, as in ticket 01.
 
-- [ ] `a_per_layer_stack_holds_the_variant_of_each_config`. Real layers 0 and 1
+- [x] `a_per_layer_stack_holds_the_variant_of_each_config`. Real layers 0 and 1
   are `Left`, and real layers 2 and 3 are `Right`.
-- [ ] `a_per_layer_stack_forward_equals_step_unrolled`. Start both runs from
+- [x] `a_per_layer_stack_forward_equals_step_unrolled`. Start both runs from
   `None` caches.
-- [ ] `one_config_builds_each_real_layer`. `LayersBuilder::new(3, a)` gives 3 real
+- [x] `one_config_builds_each_real_layer`. `LayersBuilder::new(3, a)` gives 3 real
   layers. The current tests of `src/reference/tests/` still pass.
-- [ ] `a_block_list_of_the_wrong_length_panics`. 2 configs for 3 real layers.
-- [ ] `two_widths_in_one_stack_panic`. `d_model` 8 and `d_model` 12.
-- [ ] `a_short_custom_schedule_panics` and `a_custom_index_past_the_real_layers_panics`.
-- [ ] `a_custom_schedule_that_skips_a_real_layer_builds`. `Custom(vec![0, 0, 2, 0])`
+- [x] `a_block_list_of_the_wrong_length_panics`. 2 configs for 3 real layers.
+- [x] `two_widths_in_one_stack_panic`. `d_model` 8 and `d_model` 12.
+- [x] `a_short_custom_schedule_panics` and `a_custom_index_past_the_real_layers_panics`.
+- [x] `a_custom_schedule_that_skips_a_real_layer_builds`. `Custom(vec![0, 0, 2, 0])`
   over 3 real layers builds, and real layer 1 has 1 application.
-- [ ] `the_feed_forward_mask_selects_the_layers_with_a_feed_forward`. With
+- [x] `the_feed_forward_mask_selects_the_layers_with_a_feed_forward`. With
   `mlp_layers = Some(vec![false, false, true, true])`, only real layers 2 and 3
   have `mlp` and `norm2`.
-- [ ] `a_masked_stack_forward_equals_step_unrolled`.
-- [ ] `a_mask_without_a_feed_forward_panics` and
+- [x] `a_masked_stack_forward_equals_step_unrolled`.
+- [x] `a_mask_without_a_feed_forward_panics` and
   `a_mask_of_the_wrong_length_panics`.
-- [ ] `norm2_unties_only_the_layers_with_a_feed_forward`. With
+- [x] `norm2_unties_only_the_layers_with_a_feed_forward`. With
   `untied = vec![LayerUntied::Norm2]` and the mask above, the build passes, and
   `norm2` of each layer with a feed-forward holds one copy for each application.
   Under the schedule of the spec, real layers 2 and 3 have 1 application each. So
   also run a cyclic schedule of 8 virtual layers over the mask
   `[false, true, false, true]`.
-- [ ] `the_residual_branches_count_the_feed_forward_of_each_virtual_layer`. Under
+- [x] `the_residual_branches_count_the_feed_forward_of_each_virtual_layer`. Under
   the schedule of the spec and the mask above, `residual_branches()` is
   `7 + 2 = 9`. With no mask and a feed-forward, it is `7 × 2 = 14`.
-- [ ] `an_old_network_shape_json_loads_with_no_mask`. A JSON of `NetworkShape`
+- [x] `an_old_network_shape_json_loads_with_no_mask`. A JSON of `NetworkShape`
   with no `mlp_layers` field loads through `NetworkShape::load_binary`, and
   `mlp_layers` is `None`.
-- [ ] In `src/reference/tests/muon.rs`, add
+- [x] In `src/reference/tests/muon.rs`, add
   `a_per_layer_plan_scopes_each_real_layer`. The stack of the spec with
   `untied = vec![RefUntied::GateProj]` in `a` only. Real layers 0 and 1 then hold
   3 and 2 copies of `gate_proj`, and real layers 2 and 3 hold 1 each. Check these
@@ -147,25 +147,25 @@ are `RefBlockConfig`s with `reset_align` 4 and 6, as in ticket 01.
   - the specs of real layers 0 and 1 have `tiled = true`, and the specs of real
     layers 2 and 3 have `tiled = false`,
   - no spec selects an I/O weight (`assert_plan_selects_no_io_weight`).
-- [ ] Also in `muon.rs`: `a_per_layer_plan_scopes_each_feed_forward`. With the mask
+- [x] Also in `muon.rs`: `a_per_layer_plan_scopes_each_feed_forward`. With the mask
   above, the plan has `mlp.fc1.weight` specs for real layers 2 and 3 only, and
   each one selects one weight.
 
 ### Close
 
-- [ ] Fix each user of `LayersBuilder::block` and of `residuals_per_layer` in this
+- [x] Fix each user of `LayersBuilder::block` and of `residuals_per_layer` in this
   repo, for example `src/block_contract.rs`, `src/modules/network.rs`,
   `src/modules/hnet/shape.rs`, the tests and `src/examples/`.
-- [ ] Add `src/reference/tests/per_layer.rs` to the row "Containers with
+- [x] Add `src/reference/tests/per_layer.rs` to the row "Containers with
   `RefBlock`" of `docs/agents/testing.md`.
-- [ ] Do a mutation run for each new test that did not fail first. Record each
+- [x] Do a mutation run for each new test that did not fail first. Record each
   result under `## Comments`. Include these breaks:
   - `muon_plan_of` drops the scope `real_layers.{i}.`,
   - `residual_branches` ignores the mask,
   - the build keeps `Norm2` for a layer with no feed-forward,
   - the check of a `Custom` index uses `<=`.
-- [ ] Run `cargo test --lib --features examples-common -- --test-threads=1`.
-- [ ] The complete check passes: `./scripts/check.sh`.
+- [x] Run `cargo test --lib --features examples-common -- --test-threads=1`.
+- [x] The complete check passes: `./scripts/check.sh`.
 
 ## Context
 
@@ -291,3 +291,119 @@ These rules come from `docs/burn/config-semantics.md`.
   plan".
 
 ## Comments
+
+### Test result
+
+- `cargo test --lib --features examples-common -- --test-threads=1`: 384
+  passed, 0 failed, 4 ignored.
+- `./scripts/check.sh`: exit 0. The first run found 4 long sentences in the
+  new prose (ADR-0016, `shape.rs` and `either.rs`). The second run passed after
+  the fix.
+- `cargo check`, `cargo check --all-targets --features examples-common` and
+  `cargo doc --no-deps` give no warnings.
+
+Tests that failed first, before the change that they check:
+
+- `a_block_list_of_the_wrong_length_panics`: the panic came from an index in
+  `LayersBuilder::block`.
+- `two_widths_in_one_stack_panic`: the build did not panic.
+- `a_short_custom_schedule_panics`: the panic came from the `unwrap` of
+  `Schedule::real_idx`.
+- `a_custom_index_past_the_real_layers_panics`: the panic came from an index
+  in `Applications::new`.
+- `the_feed_forward_mask_selects_the_layers_with_a_feed_forward` and
+  `norm2_unties_only_the_layers_with_a_feed_forward`: the build ignored the
+  mask, so each real layer had `mlp` and `norm2`.
+- `a_mask_without_a_feed_forward_panics` and
+  `a_mask_of_the_wrong_length_panics`: the build did not panic.
+
+The other new tests did not compile before the change, or passed at their
+first run. The mutation runs below check them.
+
+### Mutation result
+
+Each run is `cargo test --lib --features examples-common -- --test-threads=1`
+with the filter of the module (`reference::tests::per_layer`,
+`reference::tests::muon` or `reference::tests::either`). Each mutation is
+undone: each file is a copy of its version from before the runs, and a search
+for each break finds nothing.
+
+- **M1. `muon_plan_of` drops the scope `real_layers.{i}.`.**
+  `a_per_layer_plan_scopes_each_real_layer` and
+  `a_per_layer_plan_scopes_each_feed_forward` fail.
+- **M2. `residual_branches` ignores the mask.**
+  `the_residual_branches_count_the_feed_forward_of_each_virtual_layer` fails.
+- **M3. The build keeps `Norm2` for a layer with no feed-forward.**
+  `norm2_unties_only_the_layers_with_a_feed_forward` fails: `Layer::init`
+  panics.
+- **M4. The check of a `Custom` index uses `<=`.**
+  `a_custom_index_past_the_real_layers_panics` fails: the panic comes from
+  `Applications::new` and does not hold the message.
+- **M5. `block_of` gives `blocks[0]` for each real layer.**
+  `a_per_layer_stack_holds_the_variant_of_each_config` and
+  `a_per_layer_plan_scopes_each_real_layer` fail. In `either.rs`, 5 tests
+  fail: the fresh caches, the reset alignment, the parameter paths, the
+  packed-rows refusal and the horizon refusal.
+- **M6. `fresh_caches` reads real layer 0 again.**
+  `a_per_layer_stack_forward_equals_step_unrolled`,
+  `a_masked_stack_forward_equals_step_unrolled` and
+  `norm2_unties_only_the_layers_with_a_feed_forward` fail.
+- **M7. `block_of` has no branch for one config** (it always reads
+  `blocks[real]`). `one_config_builds_each_real_layer` and
+  `a_custom_schedule_that_skips_a_real_layer_builds` fail.
+- **M8. The schedule check panics on a real layer that no virtual layer
+  reaches.** `a_custom_schedule_that_skips_a_real_layer_builds` fails.
+- **M9. `Layer::step` skips the feed-forward.**
+  `a_masked_stack_forward_equals_step_unrolled` and
+  `norm2_unties_only_the_layers_with_a_feed_forward` fail.
+- **M10. The build gives the list without `Norm2` also when no real layer has
+  a feed-forward.** `norm2_without_any_feed_forward_panics` fails.
+- **M11. `muon_plan_of` ignores the mask** (the feed-forward specs for each
+  real layer). `a_per_layer_plan_scopes_each_feed_forward` fails.
+- **M12. `mlp_layers` is a `Vec<bool>` with the default `Vec::new()`, not an
+  `Option`.** `an_old_network_shape_json_loads_with_no_mask` fails with
+  `missing field mlp_layers`. The run changed two lines of the tests so that
+  they compile with the `Vec`. The load line did not change.
+
+### Decisions
+
+- **An unused real layer takes part in the reset alignment.**
+  `Layers::reset_align` and the check of `Layers::forward_packed` still read
+  each real layer, also a layer that `Schedule::Custom` does not reach. The
+  ADR states "a stack takes packed rows only when each real layer takes
+  them". A larger alignment is still correct for each layer that runs. A
+  layer with no feed-forward changes nothing here, because the alignment
+  comes from the block.
+- `LayerUntied::Norm2` with no feed-forward on any real layer (no `mlp`, or a
+  mask of `false` flags only) gives each layer the full list, so
+  `Layer::init` panics with its message. The new test
+  `norm2_without_any_feed_forward_panics` checks both cases. The ticket does
+  not list it.
+- The checks live in crate-private helpers that the builder and the shape
+  share: `block_of`, `assert_block_count`, `real_layer_has_mlp` and
+  `assert_mlp_layers_fit` in `layers.rs`, and `Schedule::assert_fits` in
+  `src/utils/schedule/mod.rs`.
+- `NetworkShape::residual_branches` runs the checks of the mask and of
+  `Schedule::Custom` first. `HNetShape::init` reads the depths before it
+  builds a stack, so a bad mask then gets the message of the build, not an
+  index panic.
+- `NetworkShape::layers_of` takes `n_real_layers` from the shape, not from
+  the length of the list. So a list of one config builds each real layer,
+  and a list of another length panics in the build.
+  `NetworkShape::muon_plan_of` panics on a list of another length with the
+  message of the build.
+- The shapes share private helpers: `NetworkShape::configure` and `finish`,
+  and `build_with` and `finish` on `LatentShape` and `VocabShape`.
+- `assert_plan_fits` of `muon.rs` accepts a tiled spec over a whole number of
+  copies of its width. The per-layer plan holds tiled specs.
+- `a_per_layer_plan_scopes_each_real_layer` also runs one training step
+  through the module optimizer of the plan, as the autodiff rules of this
+  ticket ask.
+- `either.rs` builds its mixed stacks with `LayersBuilder::per_layer`. The
+  helpers `mixed_stack_from` and `set_real_layer` go.
+- `per_layer.rs` makes `MixedConfig`, `a`, `spec_blocks`, `MASK` and
+  `spec_shape` `pub(super)` for `muon.rs`.
+- `GLOSSARY.md` gets no entry for the feed-forward mask: the docs name it with
+  the glossary term **Feed-forward**. `docs/file-map.md` does not change: its
+  `reference.rs` line covers each test file.
+- The version is `0.54.0`.

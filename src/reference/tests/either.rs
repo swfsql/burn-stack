@@ -8,7 +8,7 @@
 use super::*;
 use super::horizon_refusal::{HorizonSwitchBlock, HorizonSwitchBlockConfig, refusing_config};
 use super::packed::{packed_segments, segment_of};
-use crate::modules::{EitherBlock, EitherBlockConfig, EitherCache, Layer};
+use crate::modules::{EitherBlock, EitherBlockConfig, EitherCache};
 use crate::utils::ClassCursors;
 use crate::utils::test_helpers::panic_text;
 
@@ -24,35 +24,19 @@ const SCHEDULE: [usize; 7] = [0, 1, 2, 0, 1, 0, 3];
 /// The variant of the cache of each virtual layer under [`SCHEDULE`].
 const VARIANTS: [char; 7] = ['L', 'L', 'R', 'L', 'L', 'L', 'R'];
 
-/// The builder of the mixed stack: 4 real layers of the `Left` config, with
-/// 7 virtual layers under [`SCHEDULE`]. [`mixed_stack_from`] changes real
-/// layers 2 and 3 to the `Right` variant.
+/// The builder of the mixed stack, with 7 virtual layers under [`SCHEDULE`].
+/// Real layers 0 and 1 have the `Left` config, and real layers 2 and 3 have
+/// the `Right` config.
 fn mixed_builder() -> LayersBuilder<MixedConfig> {
-    let left = block_config().with_reset_align(4);
-    LayersBuilder::new(4, EitherBlockConfig::Left(left))
-        .with_n_virtual_layers(Some((7, Schedule::Custom(SCHEDULE.to_vec()))))
-}
-
-/// The stack of `builder`, with real layers 2 and 3 in the `Right` variant.
-/// Each of them has 1 application under [`SCHEDULE`].
-fn mixed_stack_from(builder: LayersBuilder<MixedConfig>, device: &Device) -> Layers<Mixed> {
+    let left: MixedConfig = EitherBlockConfig::Left(block_config().with_reset_align(4));
     let right: MixedConfig = EitherBlockConfig::Right(block_config().with_reset_align(6));
-    let mut layers = builder.init(device);
-    for r in [2, 3] {
-        set_real_layer(&mut layers, r, &right, device);
-    }
-    layers
-}
-
-/// Put a new layer of `config` in place of real layer `r` of `layers`, for 1
-/// application, with no feed-forward.
-fn set_real_layer<C: BlockConfig>(layers: &mut Layers<C::Block>, r: usize, config: &C, device: &Device) {
-    layers.real_layers[r] = Layer::init(config.init_block(device), D_MODEL, None, &[], 1, device);
+    LayersBuilder::per_layer(vec![left.clone(), left, right.clone(), right])
+        .with_n_virtual_layers(Some((7, Schedule::Custom(SCHEDULE.to_vec()))))
 }
 
 /// The mixed stack of [`mixed_builder`].
 fn mixed_stack(device: &Device) -> Layers<Mixed> {
-    mixed_stack_from(mixed_builder(), device)
+    mixed_builder().init(device)
 }
 
 /// The variant of each cache: `L` or `R`.
@@ -136,8 +120,7 @@ fn the_reset_alignment_of_a_stack_is_the_lcm_of_its_layers() {
 #[test]
 fn a_mixed_stack_primes_from_no_caches() {
     let device = test_device();
-    let builder = mixed_builder().with_class_latents(vec![ClassLatent::Start]);
-    let layers = mixed_stack_from(builder, &device);
+    let layers = mixed_builder().with_class_latents(vec![ClassLatent::Start]).init(&device);
     let (batch, sequence) = (2, 3);
     let x = randn3(batch, sequence, &device);
     let at = |y: &Tensor<3>, t: usize| y.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
@@ -165,12 +148,12 @@ fn a_mixed_stack_primes_from_no_caches() {
 fn a_mixed_stack_forward_packed_equals_each_segment_alone() {
     let device = test_device().autodiff();
     let lead = 2;
-    let builder = LayersBuilder {
+    let layers = LayersBuilder {
         class_latents: vec![ClassLatent::Start; lead],
         grad_horizon: Some(GradHorizon::Mask(vec![true, false, true, true, false, true, true])),
         ..mixed_builder()
-    };
-    let layers = mixed_stack_from(builder, &device);
+    }
+    .init(&device);
     let align = layers.reset_align(&((), ())).expect("the mixed stack takes packed rows");
     let (starts, width) = (vec![vec![0, align], vec![0]], 2 * align);
     let packed = Packed::from_starts(&starts, align, lead, width, &device);
@@ -209,9 +192,7 @@ type MixedWithSwitch = EitherBlock<RefBlock, HorizonSwitchBlock>;
 fn switch_stack(takes_grad_horizon: bool, device: &Device) -> Layers<MixedWithSwitch> {
     type Config = EitherBlockConfig<RefBlockConfig, HorizonSwitchBlockConfig>;
     let right: Config = EitherBlockConfig::Right(refusing_config().with_takes_grad_horizon(takes_grad_horizon));
-    let mut layers = LayersBuilder::new(2, Config::Left(block_config())).init(device);
-    set_real_layer(&mut layers, 1, &right, device);
-    layers
+    LayersBuilder::per_layer(vec![Config::Left(block_config()), right]).init(device)
 }
 
 /// A stack with a layer that takes no packed rows has no reset alignment. Its

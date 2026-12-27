@@ -40,6 +40,15 @@ pub enum Schedule {
     Stretched,
     /// Takes the real layer of each virtual layer from the index vector.
     ///
+    /// The vector holds one index for each virtual layer, and each index is
+    /// less than the real layer count. The build of a stack
+    /// ([`LayersBuilder::init`](crate::modules::LayersBuilder::init)) panics
+    /// if not.
+    ///
+    /// A real layer that the vector does not reach stays legal. The build
+    /// still makes it, once. No virtual layer runs it, so its weights get no
+    /// gradient.
+    ///
     /// # Example
     /// - virtual len = 8, real len = 3, custom = `[0, 1, 2, 2, 1, 0, 0, 0]`:\
     ///   `  →    →    →    →    →    →    →    →       `\
@@ -55,6 +64,29 @@ impl Schedule {
             Schedule::Cyclic => virtual_idx % real_len,
             Schedule::Stretched => (virtual_idx * real_len) / virtual_len,
             Schedule::Custom(map) => *map.get(virtual_idx).unwrap(),
+        }
+    }
+
+    /// Panic unless this layer schedule fits a stack of `virtual_len` virtual
+    /// layers over `real_len` real layers. A [`Self::Custom`] vector needs one
+    /// index for each virtual layer, and each index must be less than
+    /// `real_len`. The other variants fit each stack.
+    pub(crate) fn assert_fits(&self, virtual_len: usize, real_len: usize) {
+        let Schedule::Custom(map) = self else {
+            return;
+        };
+        assert_eq!(
+            map.len(),
+            virtual_len,
+            "Schedule::Custom has {} entries, but the stack has {virtual_len} virtual layers. \
+             Give one real layer index for each virtual layer.",
+            map.len(),
+        );
+        if let Some((virtual_idx, real)) = map.iter().enumerate().find(|(_, real)| **real >= real_len) {
+            panic!(
+                "Schedule::Custom maps virtual layer {virtual_idx} to real layer {real}, but the stack \
+                 has {real_len} real layers. Each index must be less than {real_len}.",
+            );
         }
     }
 

@@ -64,7 +64,8 @@ pub enum LayerUntied {
     /// The pre-norm gain of the block ([`Layer::norm`]).
     Norm,
     /// The pre-norm gain of the feed-forward ([`Layer::norm2`]). Needs
-    /// [`Layer::mlp`].
+    /// [`Layer::mlp`]. In a stack with a feed-forward mask, it unties the
+    /// pre-norm of each real layer that has a feed-forward.
     Norm2,
 }
 

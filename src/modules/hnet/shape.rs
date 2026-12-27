@@ -103,7 +103,7 @@ pub struct HNetShape {
 
 /// The residual branches of a stack (for the init rescale).
 fn branches(shape: &NetworkShape) -> usize {
-    shape.residuals_per_layer() * shape.n_applied_layers()
+    shape.residual_branches()
 }
 
 /// Build one stack of an H-Net, with its init policy over `depth` residual

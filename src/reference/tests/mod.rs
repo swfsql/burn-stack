@@ -30,12 +30,16 @@
 //!   reset alignment and packed rows of the stack. It also holds the
 //!   horizon refusal, the variant checks, the parameter paths and the
 //!   record,
+//! - `per_layer.rs`: a stack with one block config for each real layer, and
+//!   the feed-forward mask. It holds the checks of the build, the residual
+//!   branches and the JSON of a shape with no mask,
 //! - `untied.rs`: the untied copies of a parameter,
 //! - `packed.rs`: packed rows against each segment alone, in the outputs and
 //!   in the gradients, the origins and their gradients, and the checks of
 //!   their layout,
-//! - `muon.rs`: the Muon allowlist, the plans of the containers, the module
-//!   optimizer, the report, and the update of an untied projection,
+//! - `muon.rs`: the Muon allowlist, the plans of the containers, the per-layer
+//!   plan, the module optimizer, the report, and the update of an untied
+//!   projection,
 //! - `forward_only.rs`: a block with no step in a cut stack, a latent
 //!   network, an H-Net and the contracts on `Block`. It also runs a
 //!   bidirectional H-Net.
@@ -66,6 +70,7 @@ mod layers;
 mod muon;
 mod multi_gate;
 mod packed;
+mod per_layer;
 mod untied;
 
 const D_MODEL: usize = 8;

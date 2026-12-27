@@ -10,14 +10,19 @@ use crate::optim::{MuonPlan, ProjScope, ProjSpec, SubProjection, muon_config};
 use burn::optim::{AdamWConfig, GradientsParams, ModuleOptimizer};
 
 /// Each spec of `plan` selects at least one parameter. Each parameter that it
-/// selects has rank 2, and its columns are the width of the spec.
+/// selects has rank 2. Its columns are the width of the spec, or a whole
+/// number of copies of that width when the spec is tiled.
 fn assert_plan_fits(plan: &MuonPlan, params: &[FloatParam]) {
     for spec in &plan.specs {
         let hits = selected(spec, params);
         assert!(!hits.is_empty(), "the spec `{}` selects no parameter", spec.path);
         for param in hits {
             assert_eq!(param.dims.len(), 2, "the spec `{}` selects `{}`, which is not rank 2", spec.path, param.path);
-            assert_eq!(param.dims[1], spec.width(), "the spec `{}` and `{}` differ in width", spec.path, param.path);
+            let fits = match spec.tiled {
+                true => param.dims[1] % spec.width() == 0,
+                false => param.dims[1] == spec.width(),
+            };
+            assert!(fits, "the spec `{}` and `{}` differ in width", spec.path, param.path);
         }
     }
 }
@@ -143,7 +148,7 @@ fn muon_updates_an_untied_projection_one_copy_at_a_time() {
     let config = block_config().with_untied(vec![RefUntied::GateProj]);
     let layers = LayersBuilder {
         n_virtual_layers: Some((n, Schedule::Cyclic)),
-        block: config.clone(),
+        blocks: vec![config.clone()],
         ..layers_builder(1)
     }
     .init(&device);
@@ -299,6 +304,98 @@ fn describe_reports_every_parameter() {
     assert_eq!(report.lines().count(), float_params(&model).len() + 1, "{report}");
     assert_eq!(report.matches("muon[value:6 scale:2*]").count(), 2, "{report}");
     assert!(report.contains("on muon:"), "{report}");
+}
+
+/// The scope of each spec of `plan` with the path `path`, in the order of the
+/// plan.
+fn scopes_of<'a>(plan: &'a MuonPlan, path: &str) -> Vec<&'a [String]> {
+    plan.specs.iter().filter(|spec| spec.path == path).map(|spec| spec.within.as_slice()).collect()
+}
+
+/// The per-layer plan of the stack of the spec, with an untied `gate_proj` in
+/// the config `a` only. Real layers 0 and 1 hold 3 and 2 copies of
+/// `gate_proj`, and real layers 2 and 3 hold 1 each. One path then has two
+/// column layouts. The scope of each real layer gives each weight the spec of
+/// its own layer. The module optimizer of the plan takes one training step.
+#[test]
+fn a_per_layer_plan_scopes_each_real_layer() {
+    use super::per_layer::{a, spec_blocks, spec_shape};
+
+    let device = test_device().autodiff();
+    let blocks = spec_blocks(a().with_untied(vec![RefUntied::GateProj]));
+    let shape = LatentShape::new(D_MODEL, D_MODEL, spec_shape());
+    let plan = shape.stack.muon_plan_of(&blocks);
+    let model = shape.init_of(blocks, &device);
+    let params = float_params(&model);
+
+    let gate_projs: Vec<&FloatParam> = params.iter().filter(|param| param.path.ends_with("gate_proj.weight")).collect();
+    assert_eq!(gate_projs.len(), 4, "one gate_proj for each real layer");
+    for param in gate_projs {
+        let n_specs = plan
+            .specs
+            .iter()
+            .filter(|spec| selected(spec, &params).iter().any(|hit| hit.id == param.id))
+            .count();
+        assert_eq!(n_specs, 1, "{} has {n_specs} specs", param.path);
+    }
+    let tiled: Vec<(&[String], bool)> = plan
+        .specs
+        .iter()
+        .filter(|spec| spec.path == "gate_proj.weight")
+        .map(|spec| (spec.within.as_slice(), spec.tiled))
+        .collect();
+    let want: [(&[String], bool); 4] = [
+        (&["real_layers.0.".to_string()], true),
+        (&["real_layers.1.".to_string()], true),
+        (&["real_layers.2.".to_string()], false),
+        (&["real_layers.3.".to_string()], false),
+    ];
+    assert_eq!(tiled, want);
+
+    let report = plan.describe(&model);
+    for (path, owner) in [
+        ("real_layers.0.block.Left.gate_proj.weight", "muon[all:8]×3"),
+        ("real_layers.1.block.Left.gate_proj.weight", "muon[all:8]×2"),
+        ("real_layers.2.block.Right.gate_proj.weight", "muon[all:8]"),
+        ("real_layers.3.block.Right.gate_proj.weight", "muon[all:8]"),
+    ] {
+        assert!(
+            report.lines().any(|line| line.contains(path) && line.ends_with(owner)),
+            "the report gives `{path}` no `{owner}`: {report}",
+        );
+    }
+    assert_plan_fits(&plan, &params);
+    assert_plan_selects_no_io_weight(&plan, &params);
+
+    let mut optim = plan.build(&AdamWConfig::new().into(), &muon_config(0.0));
+    let x = Tensor::random([1, 4, D_MODEL], Distribution::Default, &device);
+    let (y, _) = model.forward(x, None, ((), ()), None, None);
+    let grads = GradientsParams::from_grads(y.sum().backward(), &model);
+    let _model = optim.step(1e-3, model, grads);
+}
+
+/// Under a feed-forward mask, the per-layer plan has feed-forward specs for
+/// the real layers with a feed-forward only. Each one selects the one weight
+/// of its own real layer.
+#[test]
+fn a_per_layer_plan_scopes_each_feed_forward() {
+    use super::per_layer::{MASK, a, spec_blocks, spec_shape};
+
+    let device = test_device();
+    let blocks = spec_blocks(a());
+    let shape = VocabShape::new(20, spec_shape().with_mlp_layers(Some(MASK.to_vec())));
+    let plan = shape.stack.muon_plan_of(&blocks);
+    let params = float_params(&shape.init_of(blocks, &device));
+
+    for path in ["mlp.fc1.weight", "mlp.fc2.weight"] {
+        let want: [&[String]; 2] = [&["real_layers.2.".to_string()], &["real_layers.3.".to_string()]];
+        assert_eq!(scopes_of(&plan, path), want, "{path}");
+    }
+    for spec in plan.specs.iter().filter(|spec| spec.path == "mlp.fc1.weight") {
+        assert_eq!(selected(spec, &params).len(), 1, "the spec of {:?} selects one weight", spec.within);
+    }
+    assert_plan_fits(&plan, &params);
+    assert_plan_selects_no_io_weight(&plan, &params);
 }
 
 /// Assert every bidirectional stack in `stacks` has two-pass block specs and
