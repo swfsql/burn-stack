@@ -91,7 +91,7 @@ pub use cache::{
     CacheTensors, TensorZip, cache_detach, cache_device, cache_from_inner, cache_to_inner, lift,
 };
 pub use hnet::{
-    ChunkCap, DownsampleGrad, HNet, HNetCaches, HNetShape, HNetStageShape, HNetVocabNetwork,
+    ChunkCap, DownsampleGrad, HNet, HNetCaches, HNetShape, HNetStageBlocks, HNetStageShape, HNetVocabNetwork,
     HNetVocabShape, RouterKind, Routing, RoutingMode, StepMode,
 };
 pub use layer::{Layer, LayerUntied};

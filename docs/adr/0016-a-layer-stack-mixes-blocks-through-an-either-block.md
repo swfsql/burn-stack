@@ -69,6 +69,10 @@ on an index in `Applications::new`. Neither message names the error.
   `EitherBlock<EitherBlock<A, B>, C>`.
 - One block that refuses a gradient horizon refuses it for the whole stack.
 - A stack takes packed rows only when each real layer takes them.
-- The H-Net takes one block config for each stage. A list of configs for each
-  stack of an H-Net is later work. The feed-forward mask already reaches each
-  stack of an H-Net through `NetworkShape::layers`.
+- `HNetShape::init_of` takes one list of block configs for each stack of an
+  H-Net. Each stage has an `HNetStageBlocks`: one list for the encoder and one
+  for the optional decoder. The main stack has one list. So an
+  `HNet<EitherBlock<A, B>, EitherBlock<A, B>>` holds both block types in each
+  stack. `HNetShape::init` keeps one block config for each stage. The
+  feed-forward mask reaches each stack of an H-Net through its
+  `NetworkShape`.

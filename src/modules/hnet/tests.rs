@@ -7,8 +7,11 @@ use super::chunk::plan;
 use super::smooth::{P_MAX, P_MIN, smooth, smooth_step};
 use super::*;
 use crate::block_contract::cache_diff;
-use crate::modules::{CacheTensors, NetworkShape, TensorZip, cache_detach};
-use crate::reference::{RefBlock, RefBlockConfig};
+use crate::modules::{
+    ActivationBias, CacheTensors, EitherBlock, EitherBlockConfig, EitherCache, NetworkShape, TensorZip,
+    cache_detach,
+};
+use crate::reference::{RefBlock, RefBlockConfig, RefCache};
 use crate::utils::test_helpers::{dtype_tol, max_rel_diff, test_device};
 use burn::module::{ModuleVisitor, Param};
 use burn::tensor::{Distribution, Gradients};
@@ -37,7 +40,7 @@ fn shape(n_stages: usize) -> HNetShape {
 
 /// Redraw the dechunking residual weights on `stages` so tests cover the
 /// encoder-to-decoder residual path (zero at init).
-fn redraw_residuals(stages: &mut [HNetStage<RefBlock>]) {
+fn redraw_residuals<E: Module>(stages: &mut [HNetStage<E>]) {
     for stage in stages {
         if let Some(proj) = &mut stage.residual_proj {
             proj.weight = proj.weight.clone().map(|w| {
@@ -86,12 +89,16 @@ fn zero_cosine_q(router: &mut Router) {
 }
 
 /// `step` unrolled over the positions of `x` (`[batch, sequence, d]`).
-fn step_unrolled(
-    net: &Net,
+fn step_unrolled<E: CausalBlock, M: CausalBlock>(
+    net: &HNet<E, M>,
     x: Tensor<3>,
-    caches: Option<HNetCaches<RefBlock, RefBlock>>,
+    caches: Option<HNetCaches<E, M>>,
     mode: StepMode,
-) -> (Tensor<3>, HNetCaches<RefBlock, RefBlock>, Vec<Tensor<2, Bool>>) {
+) -> (Tensor<3>, HNetCaches<E, M>, Vec<Tensor<2, Bool>>)
+where
+    E::Options: Clone,
+    M::Options: Clone,
+{
     let [_batch, sequence, _d] = x.dims();
     let mut caches = caches;
     let mut ys = Vec::new();
@@ -384,22 +391,26 @@ fn right_pad(lens: &[usize], seq: usize, device: &Device) -> Tensor<2, Bool> {
 
 /// Check that each row in a right-padded batch matches that row run alone
 /// (outputs and caches). An empty row keeps `incoming` or the fresh cache.
-fn assert_padded_rows_isolated(
-    net: &Net,
+/// Each call takes the default options.
+fn assert_padded_rows_isolated<E: Block, M: Block>(
+    net: &HNet<E, M>,
     x: &Tensor<3>,
     lens: &[usize],
-    incoming: Option<HNetCaches<RefBlock, RefBlock>>,
+    incoming: Option<HNetCaches<E, M>>,
     label: &str,
-) {
+) where
+    E::Options: Clone + Default,
+    M::Options: Clone + Default,
+{
     let [batch, seq, _d] = x.dims();
     let device = x.device();
     let pad = right_pad(lens, seq, &device);
-    let row = |c: HNetCaches<RefBlock, RefBlock>, b: usize| {
+    let row = |c: HNetCaches<E, M>, b: usize| {
         let idx = Tensor::<1, Int>::from_data([b as i64], &device);
         cache::gather_rows(c, &idx)
     };
     let zero = net.fresh_caches(batch, &device);
-    let (y, caches, _) = net.forward(x.clone(), incoming.clone(), ((), ()), Some(pad));
+    let (y, caches, _) = net.forward(x.clone(), incoming.clone(), Default::default(), Some(pad));
     for (b, &len) in lens.iter().enumerate() {
         let incoming_b = incoming.clone().map(|c| row(c, b));
         if len == 0 {
@@ -409,7 +420,7 @@ fn assert_padded_rows_isolated(
             continue;
         }
         let x_b = x.clone().narrow(0, b, 1).narrow(1, 0, len);
-        let (y_b, c_b, _) = net.forward(x_b, incoming_b, ((), ()), None);
+        let (y_b, c_b, _) = net.forward(x_b, incoming_b, Default::default(), None);
         let y_real = y.clone().narrow(0, b, 1).narrow(1, 0, len);
         assert!(max_rel_diff(y_real, y_b) < dtype_tol(TOL), "{label}, row {b}: outputs");
         assert!(cache_diff(row(caches.clone(), b), c_b) < dtype_tol(TOL), "{label}, row {b}: caches");
@@ -2861,4 +2872,477 @@ fn force_keep_all_exercises_stage_caps_and_keeps_router_gradients() {
     assert!(g_router0 > 0.0 && g_router0.is_finite(), "stage 0 router grad: {g_router0}");
     assert!(g_router1 > 0.0 && g_router1.is_finite(), "stage 1 router grad: {g_router1}");
     assert!(g_main > 0.0 && g_main.is_finite(), "main stack grad: {g_main}");
+}
+
+// ---------------------------------------------------------------------------
+// One list of block configs for each stack: a mixed H-Net
+// ---------------------------------------------------------------------------
+
+/// A block of a mixed stack: a [`RefBlock`] in each variant.
+type Mixed = EitherBlock<RefBlock, RefBlock>;
+/// The config of [`Mixed`].
+type MixedConfig = EitherBlockConfig<RefBlockConfig, RefBlockConfig>;
+/// An H-Net with mixed stacks.
+type MixedNet = HNet<Mixed, Mixed>;
+
+/// The stage widths of the mixed H-Net (outermost first). Stage 1 is wider,
+/// so the H-Net holds a width vector.
+const MIXED_WIDTHS: [usize; 2] = [6, 10];
+/// The width of the main stack of the mixed H-Net.
+const MIXED_MAIN_WIDTH: usize = 10;
+/// The layout of the encoder and of the decoder of each stage: the variant of
+/// each real layer. The decoder of a stage mirrors its encoder, so a swap of
+/// the two lists changes the layout.
+const STAGE_LAYOUTS: [(&str, &str); 2] = [("LR", "RL"), ("RL", "LR")];
+/// The layout of the main stack.
+const MAIN_LAYOUT: &str = "LLR";
+/// The schedule of the main stack: `[L0, L1, L0, R2, L1, L0, L1]`. Real
+/// layers 0 and 1 have 3 applications each.
+const MAIN_SCHEDULE: [usize; 7] = [0, 1, 0, 2, 1, 0, 1];
+/// The variant of the fresh cache of each virtual layer of the main stack
+/// under [`MAIN_SCHEDULE`].
+const MAIN_CACHE_LAYOUT: &str = "LLLRLLL";
+
+/// A config of the variant `variant` (`'L'` or `'R'`) and width `d`. The
+/// `Right` config has an activation bias, so a `Right` layer gives another
+/// output than a `Left` layer. Its gate projection is untied, so its Muon
+/// spec differs from that of a `Left` layer.
+fn mixed_config(variant: char, d: usize) -> MixedConfig {
+    match variant {
+        'L' => EitherBlockConfig::Left(RefBlockConfig::new(d)),
+        'R' => EitherBlockConfig::Right(
+            RefBlockConfig::new(d)
+                .with_untied(vec![crate::reference::RefUntied::GateProj])
+                .with_activation_bias(Some(ActivationBias::Adaptive)),
+        ),
+        _ => panic!("the variant `{variant}` is neither L nor R"),
+    }
+}
+
+/// One config of width `d` for each variant of `layout`.
+fn mixed_configs(layout: &str, d: usize) -> Vec<MixedConfig> {
+    layout.chars().map(|variant| mixed_config(variant, d)).collect()
+}
+
+/// The shape of the mixed H-Net in `mode`: two stages of two real layers in
+/// each stack, and a main stack of 3 real layers under [`MAIN_SCHEDULE`].
+fn mixed_shape(mode: RoutingMode) -> HNetShape {
+    let stack = || NetworkShape::new(2);
+    HNetShape::new(
+        (0..2).map(|_| HNetStageShape::with_stacks(stack(), stack()).with_routing_mode(mode)).collect(),
+        NetworkShape::new(3)
+            .with_n_virtual_layers(Some((MAIN_SCHEDULE.len(), crate::utils::Schedule::Custom(MAIN_SCHEDULE.to_vec())))),
+    )
+    .with_smooth_scan_block(4)
+}
+
+/// The block config lists of the mixed H-Net: [`STAGE_LAYOUTS`] at
+/// [`MIXED_WIDTHS`], and [`MAIN_LAYOUT`] at [`MIXED_MAIN_WIDTH`].
+fn mixed_blocks() -> (Vec<HNetStageBlocks<MixedConfig>>, Vec<MixedConfig>) {
+    let stages = MIXED_WIDTHS
+        .into_iter()
+        .zip(STAGE_LAYOUTS)
+        .map(|(d, (encoder, decoder))| HNetStageBlocks {
+            encoder: mixed_configs(encoder, d),
+            decoder: Some(mixed_configs(decoder, d)),
+        })
+        .collect();
+    (stages, mixed_configs(MAIN_LAYOUT, MIXED_MAIN_WIDTH))
+}
+
+/// The variant of each real layer of `layers`.
+fn layout_of(layers: &Layers<Mixed>) -> String {
+    let variant = |block: &Mixed| match block {
+        EitherBlock::Left(_) => 'L',
+        EitherBlock::Right(_) => 'R',
+    };
+    layers.real_layers.iter().map(|layer| variant(&layer.block)).collect()
+}
+
+/// The variant of each cache.
+fn cache_layout_of(caches: &[EitherCache<RefCache, RefCache>]) -> String {
+    caches
+        .iter()
+        .map(|cache| match cache {
+            EitherCache::Left(_) => 'L',
+            EitherCache::Right(_) => 'R',
+        })
+        .collect()
+}
+
+/// Panic unless each stack of `net` has its layout, and the fresh caches of
+/// the main stack follow [`MAIN_SCHEDULE`].
+fn assert_mixed_layout(net: &MixedNet, device: &Device) {
+    for (s, (stage, (encoder, decoder))) in net.stages.iter().zip(STAGE_LAYOUTS).enumerate() {
+        assert_eq!(layout_of(&stage.encoder), encoder, "the layout of the encoder of stage {s}");
+        let stage_decoder = stage.decoder.as_ref().expect("each stage of the mixed H-Net has a decoder");
+        assert_eq!(layout_of(stage_decoder), decoder, "the layout of the decoder of stage {s}");
+    }
+    assert_eq!(layout_of(&net.main.layers), MAIN_LAYOUT, "the layout of the main stack");
+    let fresh = net.fresh_caches(2, device);
+    assert_eq!(cache_layout_of(&fresh.main), MAIN_CACHE_LAYOUT, "the fresh caches of the main stack");
+}
+
+/// The mixed H-Net in `mode`, with redrawn residuals (see [`init_net`]). The
+/// build checks the layout of each stack.
+fn mixed_stacks_net(mode: RoutingMode, device: &Device) -> MixedNet {
+    let (stage_blocks, main_blocks) = mixed_blocks();
+    let mut net = mixed_shape(mode).init_of(&stage_blocks, &main_blocks, device);
+    redraw_residuals(&mut net.stages);
+    assert_mixed_layout(&net, device);
+    net
+}
+
+/// The options of each call of the mixed H-Net.
+const MIXED_OPTIONS: (((), ()), ((), ())) = (((), ()), ((), ()));
+
+/// On the mixed H-Net, `forward` equals `step` unrolled on the outputs, the
+/// caches and the decisions. The cases are both routing modes and both step
+/// modes.
+#[test]
+fn a_mixed_hnet_forward_equals_step_unrolled() {
+    let device = test_device();
+    for routing_mode in [RoutingMode::Start, RoutingMode::End] {
+        let net = mixed_stacks_net(routing_mode, &device);
+        let x = randn([3, 12, MIXED_WIDTHS[0]], &device);
+        let (y_fwd, c_fwd, routing) = net.forward(x.clone(), None, MIXED_OPTIONS, None);
+        for mode in [StepMode::Masked, StepMode::Gathered] {
+            let (y_step, c_step, kept) = step_unrolled(&net, x.clone(), None, mode);
+            let tag = format!("{routing_mode:?}, {mode:?}");
+            assert_eq!(
+                bools(routing[0].kept_bs.clone()),
+                bools(Tensor::cat(kept, 1)),
+                "{tag}: the decisions differ"
+            );
+            assert!(max_rel_diff(y_fwd.clone(), y_step) < dtype_tol(TOL), "{tag}: outputs");
+            assert!(cache_diff(c_fwd.clone(), c_step) < dtype_tol(TOL), "{tag}: caches");
+        }
+    }
+}
+
+/// On the mixed H-Net, a `forward` split into two windows (the cache in
+/// between) equals one `forward`, in both routing modes.
+#[test]
+fn a_mixed_hnet_splits_into_windows_through_the_cache() {
+    let device = test_device();
+    for routing_mode in [RoutingMode::Start, RoutingMode::End] {
+        let net = mixed_stacks_net(routing_mode, &device);
+        let x = randn([2, 13, MIXED_WIDTHS[0]], &device);
+        let (y_all, c_all, _) = net.forward(x.clone(), None, MIXED_OPTIONS, None);
+        let (y_a, c, _) = net.forward(x.clone().narrow(1, 0, 6), None, MIXED_OPTIONS, None);
+        let (y_b, c, _) = net.forward(x.narrow(1, 6, 7), Some(c), MIXED_OPTIONS, None);
+        let tag = format!("{routing_mode:?}");
+        assert!(max_rel_diff(y_all, Tensor::cat(vec![y_a, y_b], 1)) < dtype_tol(TOL), "{tag}: outputs");
+        assert!(cache_diff(c_all, c) < dtype_tol(TOL), "{tag}: caches");
+    }
+}
+
+/// On the mixed H-Net, each row of a right-padded batch gives what it gives
+/// alone, from a warm cache and from no cache. A row with no real token keeps
+/// its incoming cache, or its row of the fresh caches.
+#[test]
+fn a_mixed_hnet_padded_rows_match_each_row_alone() {
+    let device = test_device();
+    let net = mixed_stacks_net(RoutingMode::Start, &device);
+    let x = randn([3, 11, MIXED_WIDTHS[0]], &device);
+    let (_, warm, _) = net.forward(randn([3, 5, MIXED_WIDTHS[0]], &device), None, MIXED_OPTIONS, None);
+    assert_padded_rows_isolated(&net, &x, &[11, 4, 0], Some(warm), "from a warm cache");
+    assert_padded_rows_isolated(&net, &x, &[11, 4, 0], None, "from no cache");
+}
+
+/// On the mixed H-Net, the gradients of `forward` equal those of `step`
+/// unrolled, for each float parameter and for the input. The parameters
+/// include the `Left` and the `Right` blocks of each stack and the width
+/// vector.
+#[test]
+fn a_mixed_hnet_forward_and_step_have_the_same_gradients() {
+    let device = test_device().autodiff();
+    let net = mixed_stacks_net(RoutingMode::Start, &device);
+    let x = randn([2, 10, MIXED_WIDTHS[0]], &device).require_grad();
+    let w = randn([2, 10, MIXED_WIDTHS[0]], &device);
+
+    let grads_of = |y: Tensor<3>| (y * w.clone()).sum().backward();
+    let (y_fwd, _, _) = net.forward(x.clone(), None, MIXED_OPTIONS, None);
+    let g_fwd = grads_of(y_fwd);
+    let (y_step, _, _) = step_unrolled(&net, x.clone(), None, StepMode::Masked);
+    let g_step = grads_of(y_step);
+
+    let paths: Vec<String> = param_grads(&net, &g_fwd).into_iter().map(|(path, _)| path).collect();
+    for needle in ["block.Left.", "block.Right.", "pad_dimension"] {
+        assert!(
+            paths.iter().any(|path| path.contains(needle)),
+            "the mixed H-Net has no parameter `{needle}`. So the test checks no gradient of it.",
+        );
+    }
+    assert_param_grads_match(&net, &g_fwd, &g_step, true, "the mixed H-Net");
+    assert!(max_rel_diff(x.grad(&g_step).unwrap(), x.grad(&g_fwd).unwrap()) < dtype_tol(1e-3));
+}
+
+/// The path and the element count of each float parameter of `module`.
+fn param_shapes(module: &impl Module) -> Vec<(String, usize)> {
+    struct Collect {
+        path: Vec<String>,
+        out: Vec<(String, usize)>,
+    }
+    impl ModuleVisitor for Collect {
+        fn enter_module(&mut self, name: &str, _container_type: &str) {
+            self.path.push(name.to_string());
+        }
+        fn exit_module(&mut self, _name: &str, _container_type: &str) {
+            self.path.pop();
+        }
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+            self.out.push((self.path.join("."), param.val().shape().num_elements()));
+        }
+    }
+    let mut collect = Collect { path: Vec::new(), out: Vec::new() };
+    module.visit(&mut collect);
+    collect.out
+}
+
+/// `init` with one config per stage and `init_of` with
+/// [`HNetStageBlocks::uniform`] give the same parameter paths, the same
+/// parameter shapes and the same parameter count. The cases are an H-Net
+/// with decoders and a decoder-less H-Net.
+#[test]
+fn init_of_with_uniform_lists_matches_init() {
+    let device = test_device();
+    let blocks = [RefBlockConfig::new(6), RefBlockConfig::new(10)];
+    let main = RefBlockConfig::new(12);
+    let decoderless = decoderless_shape(&[
+        (RoutingMode::Start, RouterKind::Cosine, DownsampleGrad::None),
+        (RoutingMode::Start, RouterKind::Cosine, DownsampleGrad::None),
+    ]);
+    for (label, hnet_shape, has_decoder) in [("decoders", shape(2), true), ("decoder-less", decoderless, false)] {
+        let net = hnet_shape.init(&blocks, &main, &device);
+        let stage_blocks: Vec<_> =
+            blocks.iter().map(|block| HNetStageBlocks::uniform(block.clone(), has_decoder)).collect();
+        let net_of = hnet_shape.init_of(&stage_blocks, std::slice::from_ref(&main), &device);
+        assert_eq!(param_shapes(&net), param_shapes(&net_of), "{label}: the parameters");
+        assert_eq!(net.num_params(), net_of.num_params(), "{label}: the parameter count");
+        assert_eq!(net_of.stages.iter().all(|stage| stage.decoder.is_some()), has_decoder, "{label}");
+    }
+}
+
+/// The Muon plan of the mixed H-Net scopes the specs of each real layer of
+/// each stack. A `Right` layer holds one gate projection for each application,
+/// so its spec is tiled (`×` and the count of its copies). The spec of a
+/// `Left` layer is not tiled. Muon owns the three projections of each real layer, and no weight
+/// outside the stacks. The plan of the vocab network is that of its backbone.
+#[cfg(feature = "optim")]
+#[test]
+fn muon_plan_of_scopes_each_real_layer_of_each_stack() {
+    let device = test_device();
+    let hnet_shape = mixed_shape(RoutingMode::Start);
+    let (stage_blocks, main_blocks) = mixed_blocks();
+    let net = mixed_stacks_net(RoutingMode::Start, &device);
+    let report = hnet_shape.muon_plan_of(&stage_blocks, &main_blocks).describe(&net);
+    let line = |path: &str| {
+        report
+            .lines()
+            .find(|l| l.contains(path))
+            .unwrap_or_else(|| panic!("no line for {path} in\n{report}"))
+            .to_string()
+    };
+    let mut stacks: Vec<(String, &str, usize)> = Vec::new();
+    for (s, (d, (encoder, decoder))) in MIXED_WIDTHS.into_iter().zip(STAGE_LAYOUTS).enumerate() {
+        stacks.push((format!("stages.{s}.encoder."), encoder, d));
+        stacks.push((format!("stages.{s}.decoder."), decoder, d));
+    }
+    stacks.push(("main.layers.".to_string(), MAIN_LAYOUT, MIXED_MAIN_WIDTH));
+    let mut n_real_layers = 0;
+    for (prefix, layout, d) in &stacks {
+        for (i, variant) in layout.chars().enumerate() {
+            n_real_layers += 1;
+            let (name, gate) = match variant {
+                'L' => ("Left", format!("muon[all:{d}]")),
+                _ => ("Right", format!("muon[all:{d}]×1")),
+            };
+            let block = format!("{prefix}real_layers.{i}.block.{name}.");
+            assert!(line(&format!("{block}in_proj.weight")).ends_with(&format!("muon[all:{d}]")), "{block}in_proj");
+            assert!(line(&format!("{block}gate_proj.weight")).ends_with(&gate), "{block}gate_proj");
+            assert!(line(&format!("{block}out_proj.weight")).ends_with(&format!("muon[all:{d}]")), "{block}out_proj");
+        }
+    }
+    let on_muon: Vec<&str> = report.lines().filter(|l| l.contains("muon[")).collect();
+    assert_eq!(on_muon.len(), 3 * n_real_layers, "Muon owns 3 projections of each real layer:\n{report}");
+    for owned in on_muon {
+        assert!(
+            stacks.iter().any(|(prefix, _, _)| owned.contains(&format!("{prefix}real_layers."))),
+            "Muon owns a weight outside the real layers of the stacks: {owned}",
+        );
+    }
+
+    let vocab_shape = HNetVocabShape::new(hnet_shape, 11);
+    let vocab = vocab_shape.init_of(&stage_blocks, &main_blocks, &device);
+    let vocab_report = vocab_shape.muon_plan_of(&stage_blocks, &main_blocks).describe(&vocab);
+    let vocab_on_muon = vocab_report.lines().filter(|l| l.contains("muon[")).count();
+    assert_eq!(vocab_on_muon, 3 * n_real_layers, "the vocab plan:\n{vocab_report}");
+    let right_gate = "hnet.main.layers.real_layers.2.block.Right.gate_proj.weight";
+    let right_gate_line = vocab_report
+        .lines()
+        .find(|l| l.contains(right_gate))
+        .unwrap_or_else(|| panic!("no line for {right_gate} in\n{vocab_report}"));
+    assert!(right_gate_line.ends_with(&format!("muon[all:{MIXED_MAIN_WIDTH}]×1")), "{right_gate_line}");
+}
+
+/// The panic message of `f`. Panics if `f` does not panic.
+fn panic_message(label: &str, f: impl FnOnce()) -> String {
+    let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) else {
+        panic!("{label}: no panic");
+    };
+    crate::utils::test_helpers::panic_text(&*payload).unwrap_or_default()
+}
+
+/// `init_of` and `muon_plan_of` refuse lists that do not fit the stacks. Each
+/// message names the stage or the stack, and the values.
+#[test]
+fn init_of_refuses_lists_that_do_not_fit_the_stacks() {
+    let device = test_device();
+    let hnet_shape = mixed_shape(RoutingMode::Start);
+    let (stage_blocks, main_blocks) = mixed_blocks();
+    let with_stage_1 = |edit: &dyn Fn(&mut HNetStageBlocks<MixedConfig>)| {
+        let mut stage_blocks = stage_blocks.clone();
+        edit(&mut stage_blocks[1]);
+        stage_blocks
+    };
+    let decoderless = HNetShape::new(
+        (0..2).map(|_| HNetStageShape::new(NetworkShape::new(2))).collect(),
+        NetworkShape::new(1),
+    );
+    let cases: Vec<(&str, HNetShape, Vec<HNetStageBlocks<MixedConfig>>, Vec<MixedConfig>, Vec<&str>)> = vec![
+        (
+            "one list for two stages",
+            hnet_shape.clone(),
+            stage_blocks[..1].to_vec(),
+            main_blocks.clone(),
+            vec!["one `HNetStageBlocks` per stage", "2 stages, but 1"],
+        ),
+        (
+            "a decoder list without a decoder shape",
+            decoderless,
+            stage_blocks.clone(),
+            main_blocks.clone(),
+            vec!["stage 0 has no decoder shape", "decoder list of 2 block configs"],
+        ),
+        (
+            "a decoder shape without a decoder list",
+            hnet_shape.clone(),
+            with_stage_1(&|stage| stage.decoder = None),
+            main_blocks.clone(),
+            vec!["stage 1 has a decoder shape", "no decoder list"],
+        ),
+        (
+            "a decoder list of another width",
+            hnet_shape.clone(),
+            with_stage_1(&|stage| stage.decoder = Some(mixed_configs("LR", 12))),
+            main_blocks.clone(),
+            vec!["stage 1", "decoder block configs give d_model 12", "encoder block configs give d_model 10"],
+        ),
+        (
+            "an empty encoder list",
+            hnet_shape.clone(),
+            with_stage_1(&|stage| stage.encoder = Vec::new()),
+            main_blocks.clone(),
+            vec!["the encoder of stage 1 of the H-Net has no block config"],
+        ),
+        (
+            "an empty main list",
+            hnet_shape.clone(),
+            stage_blocks.clone(),
+            Vec::new(),
+            vec!["the main stack of the H-Net has no block config"],
+        ),
+        (
+            "a main list of another length",
+            hnet_shape.clone(),
+            stage_blocks.clone(),
+            mixed_configs("LR", MIXED_MAIN_WIDTH),
+            vec!["the main stack of the H-Net has 3 real layers, but 2 block configs"],
+        ),
+        (
+            "two widths in one list",
+            hnet_shape.clone(),
+            with_stage_1(&|stage| stage.decoder = Some(vec![mixed_config('L', 10), mixed_config('R', 12)])),
+            main_blocks.clone(),
+            vec!["in the decoder of stage 1", "real layer 0 has d_model 10", "real layer 1 has d_model 12"],
+        ),
+    ];
+    for (label, hnet_shape, stage_blocks, main_blocks, words) in cases {
+        let init = panic_message(label, || {
+            let _ = hnet_shape.init_of(&stage_blocks, &main_blocks, &device);
+        });
+        for word in &words {
+            assert!(init.contains(word), "{label}: the init_of panic `{init}` has no `{word}`");
+        }
+        #[cfg(feature = "optim")]
+        {
+            let plan = panic_message(label, || {
+                let _ = hnet_shape.muon_plan_of(&stage_blocks, &main_blocks);
+            });
+            for word in &words {
+                assert!(plan.contains(word), "{label}: the muon_plan_of panic `{plan}` has no `{word}`");
+            }
+        }
+    }
+}
+
+/// `HNetStageBlocks` loads back from its JSON (through `config_to_json` and
+/// `load_binary`). A JSON with no `decoder` field loads as `None`.
+#[test]
+fn stage_blocks_json_round_trip_and_missing_decoder() {
+    use burn::config::{Config, config_to_json};
+
+    // The variant and the width of each config of a list.
+    let summary = |configs: &[MixedConfig]| -> Vec<(char, usize)> {
+        configs
+            .iter()
+            .map(|config| match config {
+                EitherBlockConfig::Left(config) => ('L', config.d_model),
+                EitherBlockConfig::Right(config) => ('R', config.d_model),
+            })
+            .collect()
+    };
+    let (stage_blocks, _) = mixed_blocks();
+    let cases = [
+        (stage_blocks[0].clone(), Some(vec![('R', 6), ('L', 6)])),
+        (HNetStageBlocks { encoder: mixed_configs("RL", 6), decoder: None }, None),
+    ];
+    for (blocks, want_decoder) in cases {
+        let json = config_to_json(&blocks);
+        let loaded = HNetStageBlocks::<MixedConfig>::load_binary(json.as_bytes()).expect("the JSON loads");
+        assert_eq!(summary(&loaded.encoder), summary(&blocks.encoder), "the encoder of {json}");
+        assert_eq!(loaded.decoder.as_deref().map(summary), want_decoder, "the decoder of {json}");
+        assert_eq!(config_to_json(&loaded), json);
+    }
+    let json = format!(r#"{{ "encoder": [{}] }}"#, config_to_json(&mixed_config('L', 6)));
+    let loaded = HNetStageBlocks::<MixedConfig>::load_binary(json.as_bytes()).expect("a JSON with no decoder loads");
+    assert!(loaded.decoder.is_none());
+    assert_eq!(loaded.encoder.len(), 1);
+    assert!(matches!(&loaded.encoder[0], EitherBlockConfig::Left(config) if config.d_model == 6));
+}
+
+/// `HNetVocabShape::init_of` builds a vocab network over the mixed H-Net.
+/// Its `forward` equals its `step` unrolled on the logits.
+#[test]
+fn a_mixed_vocab_network_forward_equals_step_unrolled() {
+    let device = test_device();
+    let (stage_blocks, main_blocks) = mixed_blocks();
+    let net = HNetVocabShape::new(mixed_shape(RoutingMode::Start), 11)
+        .with_missing_lm_head(true)
+        .init_of(&stage_blocks, &main_blocks, &device);
+    assert_mixed_layout(&net.hnet, &device);
+    let ids = Tensor::<2, Int>::random([2, 9], Distribution::Uniform(0.0, 11.0), &device);
+    let flags = Tensor::<2, Int>::random([2, 9], Distribution::Uniform(0.0, 2.0), &device);
+    let x = Tensor::stack::<3>(vec![ids, flags], 2);
+    let (logits, _, _) = net.forward(x.clone(), None, MIXED_OPTIONS, None);
+    assert_eq!(logits.dims(), [2, 9, 12]);
+    let mut caches = None;
+    let mut steps = Vec::new();
+    for t in 0..9 {
+        let (l, c, _) = net.step(x.clone().narrow(1, t, 1).squeeze_dim(1), caches, StepMode::Masked);
+        caches = Some(c);
+        steps.push(l.unsqueeze_dim(1));
+    }
+    assert!(max_rel_diff(logits, Tensor::cat(steps, 1)) < dtype_tol(TOL));
 }
