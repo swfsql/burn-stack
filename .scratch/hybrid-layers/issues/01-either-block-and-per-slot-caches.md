@@ -2,7 +2,7 @@
 
 Repo: burn-stack
 
-Status: ready-for-agent
+Status: resolved
 
 Blocked by: None
 
