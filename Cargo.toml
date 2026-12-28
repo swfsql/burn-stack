@@ -83,6 +83,8 @@ burn-flex = { version = "0.22.1", default-features = false, optional = true }
 burn = { version = "0.22.1", default-features = false, features = ["extension"]}
 burn-cubecl = { version = "0.22.1", default-features = false, optional = true}
 burn-fusion = { version = "0.22.1", default-features = false, optional = true}
+# `f_einsum!`: the equation parser and planner of `einsum!`.
+burn-einsum = "0.22.1"
 # `examples-common` only: the MNIST download path.
 burn-dataset = { version = "0.22.1", features = ["network"], optional = true }
 
@@ -90,12 +92,14 @@ burn-dataset = { version = "0.22.1", features = ["network"], optional = true }
 # burn = { git = "https://github.com/tracel-ai/burn.git", rev = "a6de085337c847ee13188d6d3085955709cccf38", default-features = false, features = ["extension"] }
 # burn-cubecl = { git = "https://github.com/tracel-ai/burn.git", rev = "a6de085337c847ee13188d6d3085955709cccf38", default-features = false, optional = true}
 # burn-fusion = { git = "https://github.com/tracel-ai/burn.git", rev = "a6de085337c847ee13188d6d3085955709cccf38", default-features = false, optional = true}
+# burn-einsum = { git = "https://github.com/tracel-ai/burn.git", rev = "a6de085337c847ee13188d6d3085955709cccf38" }
 # burn-dataset = { git = "https://github.com/tracel-ai/burn.git", rev = "a6de085337c847ee13188d6d3085955709cccf38", features = ["network"], optional = true }
 
 ### For local development. ###
 # burn = { path = "../burn/crates/burn", default-features = false, features = ["extension"] }
 # burn-cubecl = { path = "../burn/crates/burn-cubecl", default-features = false, optional = true }
 # burn-fusion = { path = "../burn/crates/burn-fusion", default-features = false, optional = true }
+# burn-einsum = { path = "../burn/crates/burn-einsum" }
 
 [dev-dependencies]
 ### For the main branch. ###

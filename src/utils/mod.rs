@@ -7,7 +7,8 @@
 //! - class markers (`class`), right-padded batches (`padding`) and packed
 //!   rows (`packing`),
 //! - the custom-backward helpers that a block family needs to register its own
-//!   memory-efficient backwards (`backend_macros` / `recompute_node` / `fprim`),
+//!   memory-efficient backwards (`backend_macros` / `recompute_node` / `fprim`
+//!   / `f_einsum`),
 //! - no-grad regions (`detach`) and the captured step (`capture`),
 //! - the whole-model init policy (`init`) and the LR schedules (`scheduler`),
 //! - the per-dtype numerical constants below.
@@ -27,6 +28,9 @@ pub mod capture;
 pub mod class;
 /// Detach a module's parameters, so a no-grad prefix builds no autodiff graph.
 pub mod detach;
+/// `f_einsum!`: one einsum equation on `F` operands, planned once for each
+/// call site and run with the primitive ops of the backend.
+pub mod f_einsum;
 /// Rank-tagged `FloatTensor` primitive wrapper mirroring the `Tensor` method
 /// API, used by custom-backward gradient math.
 pub mod fprim;

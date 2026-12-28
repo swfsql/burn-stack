@@ -18,6 +18,11 @@
 //! The rank `D` is a compile-time tag, for parity with the ported code and to
 //! catch rank mistakes. Every operation defers to the runtime-shaped primitive
 //! ops of `B`.
+//!
+//! A contraction, an outer product, a multi-axis reduction or an axis reorder
+//! on `F` is one [`f_einsum!`](crate::f_einsum) call
+//! (`f_einsum!("bmhp,bmhr->bhpr", v_bmhp, k_bmhr)`), as `Tensor` code uses
+//! `einsum!`. The macro and its executor are in `utils::f_einsum`.
 
 use burn::backend::Backend;
 use burn::backend::get_device_settings;

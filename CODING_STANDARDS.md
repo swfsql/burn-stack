@@ -16,7 +16,8 @@ paths, banned test patterns and STE-100 lint) run in `scripts/check.sh`.
   `cargo check` and `cargo doc --no-deps` free of warnings.
 - Write a contraction, outer product, multi-axis reduction, axis reorder or
   broadcast scale (one that needs an `unsqueeze` or an `expand`) as one
-  `burn::tensor::einsum!` call (the literal macro, never `Tensor::einsum`). Its
+  `burn::tensor::einsum!` call (the literal macro, never `Tensor::einsum`). On
+  `F<B, D>`, use `f_einsum!`, with the same rules. Its
   subscripts are the shape-suffix letters of the operands
   (`einsum!("bsd,vd->bsv", x_bsd, weight_vd)`). A suffix that repeats a letter
   for two axes takes distinct subscripts, as `../burn-mamba/docs/notation.md`

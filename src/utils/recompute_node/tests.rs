@@ -9,6 +9,7 @@
 //! the checkpoint strategy of the `Autodiff<B, C>` impl.
 
 use super::{Prim, RecomputeOp, recompute_pair};
+use crate::f_einsum;
 use crate::utils::fprim::F;
 use crate::utils::test_helpers::{dtype_tol, max_rel_diff, test_device};
 use burn::backend::autodiff::{Autodiff, checkpoint::strategy::CheckpointStrategy};
@@ -59,7 +60,7 @@ trait TestOpExt: Backend {
         if adds_origin {
             y_bs = y_bs + F::new(origin_bs);
         }
-        let final_state_b = F::<Self, 1>::new(scale_b) * x_bs.sum_dim(1).squeeze_dim::<1>(1);
+        let final_state_b: F<Self, 1> = f_einsum!("b,bs->b", F::<Self, 1>::new(scale_b), x_bs);
         (y_bs.inner(), final_state_b.inner())
     }
 }
@@ -97,7 +98,7 @@ impl<B: Backend + TestOpExt> RecomputeOp<B, 4> for TestOp {
 
         let d_kept_bs = d_y_bs.clone() * keep_bs;
         let d_a_bs = d_kept_bs.clone() * x_bs.clone();
-        let d_scale_b = d_final_state_b.clone() * x_bs.sum_dim(1).squeeze_dim::<1>(1);
+        let d_scale_b: F<B, 1> = f_einsum!("b,bs->b", d_final_state_b.clone(), x_bs);
         let d_state_x_bs = (d_final_state_b * scale_b).unsqueeze_dim::<2>(1).expand(shape_bs);
         let d_x_bs = d_kept_bs * a_bs + d_state_x_bs;
 
