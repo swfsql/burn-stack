@@ -51,6 +51,9 @@ pub const P_MAX: f64 = 1.0 - 1e-4;
 /// clamps it to `[P_MIN, P_MAX]`. `pad_bk` (`None` ⇒ none) marks the absent
 /// chunks, which hold the state. `smooth` computes in f32 when the inputs are
 /// f16/bf16.
+///
+/// The subscripts `i` and `j` are the target and the source of a decay
+/// matrix (`decay_bnll`, `decay_bnn`).
 pub fn smooth(
     x_bkd: Tensor<3>,
     p_bk: Tensor<2>,
@@ -88,7 +91,7 @@ pub fn smooth(
 
     // ln(1 − P) and the write P·x, split into scan blocks.
     let la_bnl = p_bk.clone().neg().log1p().reshape([batch, n, l]);
-    let w_bnld = (p_bk.unsqueeze_dim::<3>(2) * x_bkd).reshape([batch, n, l, d]);
+    let w_bnld = einsum!("bk,bkd->bkd", p_bk, x_bkd).reshape([batch, n, l, d]);
 
     // 1. The outputs of each scan block from a zero start.
     let decay_bnll = segsum::<3, 4>(la_bnl.clone()).exp();
@@ -114,7 +117,8 @@ pub fn smooth(
             ],
             1,
         );
-        einsum!("bij,bjd->bid", segsum::<2, 3>(u_bn).exp(), h_bnd)
+        let decay_bnn = segsum::<2, 3>(u_bn).exp();
+        einsum!("bij,bjd->bid", decay_bnn, h_bnd)
     };
 
     // 3. Each chunk adds the entering state, decayed through the chunks

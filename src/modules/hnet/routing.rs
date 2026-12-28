@@ -679,6 +679,7 @@ impl Routing {
                 let real_bs = pad_bs.clone().bool_not().float();
                 let n = real_bs.clone().sum().clamp_min(1.0);
                 let f = kept_bs.sum() / n.clone();
+                let real_bs = real_bs.cast(self.prob_bs.dtype());
                 let g = einsum!("bs,bs->", self.prob_bs.clone(), real_bs) / n;
                 (f, g)
             }

@@ -14,15 +14,16 @@ paths, banned test patterns and STE-100 lint) run in `scripts/check.sh`.
   stays generic over `B`.
 - `#![warn(missing_docs)]` is on. Document every new public item. Keep
   `cargo check` and `cargo doc --no-deps` free of warnings.
-- Write a contraction, outer product, multi-axis reduction, broadcast scale or
-  axis reorder as one `burn::tensor::einsum!` call (the literal macro, never
-  `Tensor::einsum`). Its subscripts are the shape-suffix letters of the
-  operands (`einsum!("bsd,vd->bsv", x_bsd, weight_vd)`). A suffix that repeats
-  a letter for two axes takes distinct subscripts, as
-  `../burn-mamba/docs/notation.md` gives them. The doc comment of the function
-  names each letter that `docs/notation.md` does not give. Exceptions: a test
-  oracle of code that uses `einsum!` for the same contraction, and the SISO
-  twins of burn-mamba.
+- Write a contraction, outer product, multi-axis reduction, axis reorder or
+  broadcast scale (one that needs an `unsqueeze` or an `expand`) as one
+  `burn::tensor::einsum!` call (the literal macro, never `Tensor::einsum`). Its
+  subscripts are the shape-suffix letters of the operands
+  (`einsum!("bsd,vd->bsv", x_bsd, weight_vd)`). A suffix that repeats a letter
+  for two axes takes distinct subscripts, as `../burn-mamba/docs/notation.md`
+  gives them. The doc comment of the function names each subscript that
+  `../burn-mamba/docs/notation.md` does not give, or gives with another
+  meaning. Exceptions: a test oracle of code that uses `einsum!` for the same
+  contraction, and the SISO twins of burn-mamba.
 - Test every container against `RefBlock`, not a real family (ADR-0005). Extend
   `RefBlock` when the container surface grows.
 - Do not run `cargo fmt`. Edit files with Edit and Write tools only.

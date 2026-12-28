@@ -476,8 +476,11 @@ pub(crate) fn apply_vocab_heads(
     let flag = flag_head.forward(x_bsd.clone());
     let logits = match lm_head {
         Some(lm_head) => lm_head.forward(x_bsd),
-        // Weight tying: the embedding weight `[padded_vocab, d_model]` is the head.
-        None => einsum!("bsd,vd->bsv", x_bsd, embedding.weight.val()),
+        None => {
+            // Weight tying: the embedding weight is the head.
+            let weight_vd = embedding.weight.val();
+            einsum!("bsd,vd->bsv", x_bsd, weight_vd)
+        }
     };
     Tensor::cat(vec![logits, flag], 2)
 }
