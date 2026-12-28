@@ -2571,6 +2571,10 @@ fn chunk_plan_with_cap_truncates_only_overflowing_rows() {
 #[test]
 fn chunk_cap_single_stage_matches_prefix_outputs_and_gradients() {
     let device = test_device().autodiff();
+    // `bias_routers_high` does not bias a Cosine router, so with random draws
+    // a `Start/Cosine` row can keep 3 positions or fewer, and not overflow the
+    // cap. With seed 0, each row keeps more than 3 positions.
+    let _draws = FixedDraws::new(&device, 0);
     for (tag, mode, kind) in [
         ("Start/Cosine", RoutingMode::Start, RouterKind::Cosine),
         ("End/MlpPredictor", RoutingMode::End, RouterKind::MlpPredictor),
@@ -2592,7 +2596,10 @@ fn chunk_cap_single_stage_matches_prefix_outputs_and_gradients() {
         let raw_counts: Vec<usize> = (0..2)
             .map(|b| raw_kept[b * 14..(b + 1) * 14].iter().filter(|&&k| k).count())
             .collect();
-        assert!(raw_counts.iter().all(|&c| c > 3), "{tag}: test requires overflow, got {raw_counts:?}");
+        assert!(
+            raw_counts.iter().all(|&c| c > 3),
+            "{tag}: test requires overflow (each row keeps more than 3 positions), got {raw_counts:?}"
+        );
 
         // Default `forward` applies `stage.chunk_cap` and matches explicit `forward_with_caps`.
         let (y_cap, _, r_cap) = net.forward(x.clone(), None, ((), ()), None);
