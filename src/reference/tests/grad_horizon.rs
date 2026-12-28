@@ -16,7 +16,7 @@ use super::*;
 use crate::modules::Residuals;
 use crate::utils::ClassCursors;
 use crate::utils::test_helpers::panic_text;
-use burn::tensor::Gradients;
+use burn::tensor::{Gradients, einsum};
 
 /// Panic unless each float parameter of real layer `i` has a gradient in
 /// `grads` exactly when `tracked[i]`. The stack must run each real layer once,
@@ -41,12 +41,13 @@ fn assert_only_tracked_layers_train(layers: &Layers<RefBlock>, grads: &Gradients
 fn weighted_loss(y: &Tensor<3>, caches: &[RefCache]) -> impl Fn(Tensor<3>, Vec<RefCache>) -> Tensor<1> + use<> {
     let normal = Distribution::Normal(0.0, 1.0);
     let device = y.device();
-    let y_weights = Tensor::<3>::random(y.dims(), normal, &device);
+    let y_weights_bsd = Tensor::<3>::random(y.dims(), normal, &device);
     let state_weights: Vec<Tensor<2>> =
         caches.iter().map(|c| Tensor::random(c.state_bd.dims(), normal, &device)).collect();
-    move |y, caches| {
+    move |y_bsd, caches| {
         let states = caches.into_iter().zip(&state_weights);
-        states.fold((y * y_weights.clone()).sum(), |acc, (c, w)| acc + (c.state_bd * w.clone()).sum())
+        let y_loss = einsum!("bsd,bsd->", y_bsd, &y_weights_bsd);
+        states.fold(y_loss, |acc, (c, w_bd)| acc + einsum!("bd,bd->", c.state_bd, w_bd))
     }
 }
 
@@ -562,26 +563,27 @@ fn prime_head(head: &Tensor<3>) -> Tensor<2> {
 /// and in the step, `x` is the input. The prime reads only the shape of `x`.
 /// Returns the gradient of the input ([`flat_grad`]) and the gradients of the
 /// run.
-fn run_call(layers: &Layers<RefBlock>, call: Call, x: &Tensor<3>, head: &Tensor<3>) -> (Tensor<1>, Gradients) {
+fn run_call(layers: &Layers<RefBlock>, call: Call, x: &Tensor<3>, head_bsd: &Tensor<3>) -> (Tensor<1>, Gradients) {
     match call {
         Call::Forward => {
             let x = x.clone().require_grad();
-            let (y, _) = layers.forward(x.clone(), None, (), None, None);
-            let grads = (y * head.clone()).sum().backward();
+            let (y_bsd, _) = layers.forward(x.clone(), None, (), None, None);
+            let grads = einsum!("bsd,bsd->", y_bsd, head_bsd).backward();
             (flat_grad(&x, &grads), grads)
         }
         Call::Step => {
             let x = x.clone().require_grad();
-            let y = step_unrolled(layers, x.clone());
-            let grads = (y * head.clone()).sum().backward();
+            let y_bsd = step_unrolled(layers, x.clone());
+            let grads = einsum!("bsd,bsd->", y_bsd, head_bsd).backward();
             (flat_grad(&x, &grads), grads)
         }
         Call::Prime => {
             // One latent row for each row of the batch.
             let [batch, sequence, _] = x.dims();
             let mut class = ClassCursors::new(sequence);
-            let (y, _) = layers.prime(batch, None, Some(&mut class));
-            let grads = (y.expect("a latent waits at the start") * prime_head(head)).sum().backward();
+            let (y_bd, _) = layers.prime(batch, None, Some(&mut class));
+            let y_bd = y_bd.expect("a latent waits at the start");
+            let grads = einsum!("bd,bd->", y_bd, prime_head(head_bsd)).backward();
             let emb = layers.class_latents_emb.as_ref().expect("the latent table").val();
             (flat_grad(&emb, &grads), grads)
         }

@@ -21,7 +21,7 @@ use crate::utils::div_eps;
 use crate::utils::test_helpers::test_device;
 use burn::module::Param;
 use burn::prelude::*;
-use burn::tensor::{DType, Distribution, FloatDType};
+use burn::tensor::{DType, Distribution, FloatDType, einsum};
 
 /// The rows of each input at one scale.
 const ROWS: usize = 4;
@@ -134,14 +134,14 @@ fn host<const D: usize>(t: Tensor<D>) -> Vec<f64> {
     t.into_data().try_into_vec_as::<f64>().unwrap()
 }
 
-/// `f(x)` and the gradient of `Σ f(x)·h` with respect to `x`, as host values.
-/// `x` enters `f` as a leaf on the autodiff backend.
-fn forward_and_gradient(x: Tensor<2>, h: Tensor<2>, f: impl FnOnce(Tensor<2>) -> Tensor<2>) -> (Vec<f64>, Vec<f64>) {
+/// `f(x)` and the gradient of `Σ f(x)·h_bd` with respect to `x`, as host
+/// values. `x` enters `f` as a leaf on the autodiff backend.
+fn forward_and_gradient(x: Tensor<2>, h_bd: Tensor<2>, f: impl FnOnce(Tensor<2>) -> Tensor<2>) -> (Vec<f64>, Vec<f64>) {
     let x = Param::from_tensor(Tensor::from_inner(x));
-    let y = f(x.val());
-    let grads = (y.clone() * Tensor::from_inner(h)).sum().backward();
+    let y_bd = f(x.val());
+    let grads = einsum!("bd,bd->", &y_bd, Tensor::from_inner(h_bd)).backward();
     let gradient = x.val().grad(&grads).expect("the input has a gradient");
-    (host(y.inner()), host(gradient))
+    (host(y_bd.inner()), host(gradient))
 }
 
 /// The largest magnitude of `v`.

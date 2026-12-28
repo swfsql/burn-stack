@@ -13,7 +13,7 @@ use crate::reference::RefBlockConfig;
 use crate::utils::test_helpers::{dtype_tol, max_abs_diff, test_device};
 use burn::config::{Config, config_to_json};
 use burn::module::{Module, Param};
-use burn::tensor::Distribution;
+use burn::tensor::{Distribution, einsum};
 use burn::prelude::*;
 
 /// The analytical constants match the paper formulas under `Z ~ N(0, 1/3)`.
@@ -100,8 +100,8 @@ fn wrappers_propagate_gradients() {
         ($ty:ident) => {{
             for module in [$ty::fixed_bias(), $ty::adaptive()] {
                 let x = Param::from_tensor(Tensor::from_inner(base.clone()));
-                let w = Tensor::from_inner(weights.clone());
-                let loss = (module.forward(x.val()) * w).sum();
+                let w_bd = Tensor::from_inner(weights.clone());
+                let loss = einsum!("bd,bd->", module.forward(x.val()), w_bd);
                 let grads = loss.backward();
                 let grad = x
                     .val()

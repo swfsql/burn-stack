@@ -15,6 +15,7 @@ use burn::backend::autodiff::{Autodiff, checkpoint::strategy::CheckpointStrategy
 use burn::backend::tensor::FloatTensor;
 use burn::backend::{Backend, Dispatch, backend_extension};
 use burn::prelude::*;
+use burn::tensor::einsum;
 
 const TOL: f32 = 1e-5;
 
@@ -220,7 +221,7 @@ fn run(forward: Forward, device: &Device, tracked: [bool; 4], adds_origin: bool)
 
     let weight_bs = Tensor::<2>::from_floats([[1.0, -1.0, 2.0], [0.5, 3.0, -2.0]], device);
     let weight_b = Tensor::<1>::from_floats([0.25, 2.0], device);
-    let loss = (y_bs * weight_bs).sum() + (final_state_b * weight_b).sum();
+    let loss = einsum!("bs,bs->", y_bs, weight_bs) + einsum!("b,b->", final_state_b, weight_b);
     let grads = loss.backward();
     Run {
         d_a_bs: a_bs.grad(&grads),

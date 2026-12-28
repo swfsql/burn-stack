@@ -59,7 +59,7 @@ use burn::lr_scheduler::module_lr_scheduler::{ModuleLearningRate, ModuleLrSchedu
 use burn::module::{Param, ParamGroup};
 use burn::prelude::*;
 use burn::store::ModuleRecord;
-use burn::tensor::Distribution;
+use burn::tensor::{Distribution, einsum};
 use burn::train::{ClassificationOutput, InferenceStep, TrainOutput, TrainStep};
 use std::cell::RefCell;
 use std::ffi::OsString;
@@ -254,9 +254,10 @@ impl LmExample for Fake {
         assert_eq!(row_logits.dims(), [rows, LOGITS]);
         let logits = row_logits.clone().reshape([rows, 1, LOGITS]).expand([rows, seq_len, LOGITS]);
         let output = lm_output(logits, inputs, targets.clone(), &scored);
+        // The subscript `v` is the logit axis, `[LOGITS]`.
         let extra_loss = self.extra_loss.then(|| {
-            let first = net.first.val();
-            (first.clone() * first).sum() * EXTRA_LOSS_SCALE
+            let first_v = net.first.val();
+            einsum!("v,v->", &first_v, &first_v) * EXTRA_LOSS_SCALE
         });
         let (first, second) = net.values();
         self.calls.borrow_mut().push(Call::Forward(Box::new(Forward {
@@ -290,9 +291,10 @@ impl LmExample for Fake {
         self.calls.borrow_mut().push(Call::ExtraPass { positions });
         self.extra_pass.then(|| {
             // A batch of its own, `[LOGITS]`, on the device of the batches.
-            let weight = Tensor::<1>::full([LOGITS], EXTRA_PASS_SCALE * positions as f64, device);
-            let second = net.second.val();
-            (second.clone() * second * weight).sum()
+            // The subscript `v` is the logit axis.
+            let weight_v = Tensor::<1>::full([LOGITS], EXTRA_PASS_SCALE * positions as f64, device);
+            let second_v = net.second.val();
+            einsum!("v,v,v->", &second_v, &second_v, weight_v)
         })
     }
 

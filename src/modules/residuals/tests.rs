@@ -2,7 +2,7 @@ use super::*;
 use crate::modules::MultiGateResidual;
 use crate::utils::test_helpers::{dtype_tol, max_abs_diff, test_device};
 use burn::module::Param;
-use burn::tensor::Distribution;
+use burn::tensor::{Distribution, einsum};
 
 const D_MODEL: usize = 8;
 
@@ -162,7 +162,8 @@ enum MiddleJoins {
 
 /// A stack of 4 joins. Joins 1 and 2 have zero transforms. The loss is on the
 /// token and on the residual streams at the top. Returns the residual streams
-/// at the top, and the gradient of the input.
+/// at the top, and the gradient of the input. The subscript `n` is the stream
+/// axis.
 fn run_joins(
     residuals: &Residuals,
     x: &Tensor<3>,
@@ -189,9 +190,10 @@ fn run_joins(
         }
     }
     let (value, _) = residuals.join(value, at(3, false, false), layer);
-    let mut loss = (value.token.clone() * heads.0.clone()).sum();
-    if let Some(streams) = &value.streams {
-        loss = loss + (streams.clone() * heads.1.clone()).sum();
+    let (head_bsd, head_bsnd) = heads;
+    let mut loss = einsum!("bsd,bsd->", &value.token, head_bsd);
+    if let Some(streams_bsnd) = &value.streams {
+        loss = loss + einsum!("bsnd,bsnd->", streams_bsnd, head_bsnd);
     }
     let grad = x.grad(&loss.backward()).expect("the input gets a gradient");
     (value, grad)

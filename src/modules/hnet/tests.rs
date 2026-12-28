@@ -14,7 +14,7 @@ use crate::modules::{
 use crate::reference::{RefBlock, RefBlockConfig, RefCache};
 use crate::utils::test_helpers::{dtype_tol, max_abs_diff, max_rel_diff, test_device};
 use burn::module::{ModuleVisitor, Param};
-use burn::tensor::{Distribution, Gradients};
+use burn::tensor::{Distribution, Gradients, einsum};
 
 type Net = HNet<RefBlock, RefBlock>;
 
@@ -345,9 +345,9 @@ fn forward_and_step_have_the_same_gradients() {
     let device = test_device().autodiff();
     let net = net(&[6, 10], 10, &device);
     let x = randn([2, 10, 6], &device).require_grad();
-    let w = randn([2, 10, 6], &device);
+    let w_bsd = randn([2, 10, 6], &device);
 
-    let grads_of = |y: Tensor<3>| (y * w.clone()).sum().backward();
+    let grads_of = |y_bsd: Tensor<3>| einsum!("bsd,bsd->", y_bsd, &w_bsd).backward();
     let (y_fwd, _, _) = net.forward(x.clone(), None, ((), ()), None);
     let g_fwd = grads_of(y_fwd);
     let (y_step, _, _) = step_unrolled(&net, x.clone(), None, StepMode::Masked);
@@ -696,9 +696,9 @@ fn end_mode_forward_and_step_have_the_same_gradients() {
     let device = test_device().autodiff();
     let net = end_net(&[6, 10], 10, &device);
     let x = randn([2, 12, 6], &device).require_grad();
-    let w = randn([2, 12, 6], &device);
+    let w_bsd = randn([2, 12, 6], &device);
 
-    let grads_of = |y: Tensor<3>| (y * w.clone()).sum().backward();
+    let grads_of = |y_bsd: Tensor<3>| einsum!("bsd,bsd->", y_bsd, &w_bsd).backward();
     let (y_fwd, _, routing) = net.forward(x.clone(), None, ((), ()), None);
     assert!(bools(routing[0].kept_bs.clone().narrow(1, 0, 1)).iter().all(|b| !b));
     let g_fwd = grads_of(y_fwd);
@@ -791,12 +791,12 @@ fn learnable_init_smooth_feeds_zero_chunk_skip_and_matches_step() {
     // Force zero kept positions so every position reads `z̄₀`.
     zero_cosine_q(&mut net.stages[0].router);
     let x = randn([2, 6, 8], &device);
-    let w = randn([2, 6, 8], &device);
+    let w_bsd = randn([2, 6, 8], &device);
 
     // At zero init, `init_smooth` still gets a non-zero gradient matching step.
-    let (y_zero, _, routing) = net.forward(x.clone(), None, ((), ()), None);
+    let (y_zero_bsd, _, routing) = net.forward(x.clone(), None, ((), ()), None);
     assert!(bools(routing[0].kept_bs.clone()).iter().all(|b| !b));
-    let g_fwd = (y_zero.clone() * w.clone()).sum().backward();
+    let g_fwd = einsum!("bsd,bsd->", &y_zero_bsd, &w_bsd).backward();
     let g_init_fwd = net.stages[0]
         .init_smooth
         .as_ref()
@@ -810,17 +810,17 @@ fn learnable_init_smooth_feeds_zero_chunk_skip_and_matches_step() {
     net.stages[0].init_smooth = net.stages[0].init_smooth.clone().map(|p| {
         p.map(|t| randn(t.dims(), &t.device()).set_require_grad(t.is_require_grad()))
     });
-    let (y_fwd, c_fwd, _) = net.forward(x.clone(), None, ((), ()), None);
+    let (y_fwd_bsd, c_fwd, _) = net.forward(x.clone(), None, ((), ()), None);
     assert!(
-        max_rel_diff(y_fwd.clone(), y_zero) > 1e-3,
+        max_rel_diff(y_fwd_bsd.clone(), y_zero_bsd) > 1e-3,
         "non-zero init_smooth must change the zero-chunk output"
     );
-    let g_fwd = (y_fwd.clone() * w.clone()).sum().backward();
+    let g_fwd = einsum!("bsd,bsd->", &y_fwd_bsd, &w_bsd).backward();
     for mode in [StepMode::Masked, StepMode::Gathered] {
-        let (y_step, c_step, _) = step_unrolled(&net, x.clone(), None, mode);
-        assert!(max_rel_diff(y_fwd.clone(), y_step.clone()) < dtype_tol(TOL), "{mode:?}: outputs");
+        let (y_step_bsd, c_step, _) = step_unrolled(&net, x.clone(), None, mode);
+        assert!(max_rel_diff(y_fwd_bsd.clone(), y_step_bsd.clone()) < dtype_tol(TOL), "{mode:?}: outputs");
         assert!(cache_diff(c_fwd.clone(), c_step) < dtype_tol(TOL), "{mode:?}: caches");
-        let g_step = (y_step * w.clone()).sum().backward();
+        let g_step = einsum!("bsd,bsd->", y_step_bsd, &w_bsd).backward();
         let gf = net.stages[0].init_smooth.as_ref().unwrap().val().grad(&g_fwd).unwrap();
         let gs = net.stages[0].init_smooth.as_ref().unwrap().val().grad(&g_step).unwrap();
         assert!(max_rel_diff(gs, gf) < dtype_tol(1e-3), "{mode:?}: init_smooth grad");
@@ -843,15 +843,15 @@ fn learnable_init_smooth_end_mode_matches_step_with_chunks() {
         });
     }
     let x = randn([2, 12, 6], &device).require_grad();
-    let w = randn([2, 12, 6], &device);
+    let w_bsd = randn([2, 12, 6], &device);
 
-    let (y_fwd, c_fwd, _) = net.forward(x.clone(), None, ((), ()), None);
-    let g_fwd = (y_fwd.clone() * w.clone()).sum().backward();
+    let (y_fwd_bsd, c_fwd, _) = net.forward(x.clone(), None, ((), ()), None);
+    let g_fwd = einsum!("bsd,bsd->", &y_fwd_bsd, &w_bsd).backward();
     assert!(param_grads(&net, &g_fwd).iter().any(|(path, _)| path.contains("init_smooth")));
     for mode in [StepMode::Masked, StepMode::Gathered] {
-        let (y_step, c_step, _) = step_unrolled(&net, x.clone(), None, mode);
-        let g_step = (y_step.clone() * w.clone()).sum().backward();
-        assert!(max_rel_diff(y_fwd.clone(), y_step) < dtype_tol(TOL), "{mode:?}: outputs");
+        let (y_step_bsd, c_step, _) = step_unrolled(&net, x.clone(), None, mode);
+        let g_step = einsum!("bsd,bsd->", &y_step_bsd, &w_bsd).backward();
+        assert!(max_rel_diff(y_fwd_bsd.clone(), y_step_bsd) < dtype_tol(TOL), "{mode:?}: outputs");
         assert!(cache_diff(c_fwd.clone(), c_step) < dtype_tol(TOL), "{mode:?}: caches");
         assert_param_grads_match(&net, &g_fwd, &g_step, true, &format!("{mode:?}"));
     }
@@ -975,7 +975,8 @@ fn force_end_on_start_panics_without_stages() {
 
 /// `force_end_on_start` forces `p = 1.0` at stage 0 on the last start
 /// embedding in both `forward_opened` and `prime`. Outputs, caches and
-/// gradients match across 1 and 2 stages and both step modes.
+/// gradients match across 1 and 2 stages and both step modes. The subscript
+/// `v` is the vocabulary axis.
 #[test]
 fn force_end_on_start_matches_prime_then_steps() {
     let device = test_device().autodiff();
@@ -1018,23 +1019,23 @@ fn force_end_on_start_matches_prime_then_steps() {
         let ids = Tensor::<2, Int>::random([2, 7], Distribution::Uniform(0.0, 11.0), &device);
         let flags = Tensor::<2, Int>::zeros([2, 7], &device);
         let x = Tensor::stack::<3>(vec![ids, flags], 2);
-        let (logits_fwd, c_fwd, routing) = net.forward_opened(x.clone(), ((), ()), None);
+        let (logits_fwd_bsv, c_fwd, routing) = net.forward_opened(x.clone(), ((), ()), None);
         let forced_col = bools(routing[0].kept_bs.clone().narrow(1, n_start - 1, 1));
         assert!(forced_col.iter().all(|&b| b), "last start embedding must be kept");
 
-        let w = randn([2, 8, 12], &device);
-        let g_fwd = (logits_fwd.clone().narrow(1, n_start - 1, 8) * w.clone()).sum().backward();
+        let w_bsv = randn([2, 8, 12], &device);
+        let g_fwd = einsum!("bsv,bsv->", logits_fwd_bsv.clone().narrow(1, n_start - 1, 8), &w_bsv).backward();
 
         for mode in [StepMode::Masked, StepMode::Gathered] {
             let tag = format!("stages={n_stages}, n_start={n_start}, {mode:?}");
-            let (logits_step, caches) = prime_then_step(&net, x.clone(), mode);
+            let (logits_step_bsv, caches) = prime_then_step(&net, x.clone(), mode);
             assert!(
-                max_rel_diff(logits_fwd.clone().narrow(1, n_start - 1, 8), logits_step.clone())
+                max_rel_diff(logits_fwd_bsv.clone().narrow(1, n_start - 1, 8), logits_step_bsv.clone())
                     < dtype_tol(TOL),
                 "{tag}: logits"
             );
             assert!(cache_diff(c_fwd.clone(), caches) < dtype_tol(TOL), "{tag}: caches");
-            let g_step = (logits_step * w.clone()).sum().backward();
+            let g_step = einsum!("bsv,bsv->", logits_step_bsv, &w_bsv).backward();
             assert_param_grads_match(&net, &g_fwd, &g_step, false, &tag);
         }
     }
@@ -1173,7 +1174,7 @@ fn predictor_initial_prob_is_half_and_skips_when_empty() {
     }
 
     let x = randn([2, 6, 8], &device);
-    let w_loss = randn([2, 6, 8], &device);
+    let w_loss_bsd = randn([2, 6, 8], &device);
     let (y_fwd, c_fwd, routing) = net.forward(x.clone(), None, ((), ()), None);
     assert!(bools(routing[0].kept_bs.clone()).iter().all(|b| !b));
     let probs0: Vec<f32> = routing[0].prob_bs.clone().into_data().try_into_vec_as().unwrap();
@@ -1196,14 +1197,14 @@ fn predictor_initial_prob_is_half_and_skips_when_empty() {
     assert!(gw_ratio.abs().max().into_scalar::<f32>() > 1e-6);
     assert!(gb_ratio.abs().max().into_scalar::<f32>() > 1e-6);
 
-    let (y_fwd_g, _, _) = net.forward(x.clone(), None, ((), ()), None);
-    let g_fwd = (y_fwd_g * w_loss.clone()).sum().backward();
+    let (y_fwd_g_bsd, _, _) = net.forward(x.clone(), None, ((), ()), None);
+    let g_fwd = einsum!("bsd,bsd->", y_fwd_g_bsd, &w_loss_bsd).backward();
     for mode in [StepMode::Masked, StepMode::Gathered] {
-        let (y_step, c_step, kept) = step_unrolled(&net, x.clone(), None, mode);
+        let (y_step_bsd, c_step, kept) = step_unrolled(&net, x.clone(), None, mode);
         assert!(bools(Tensor::cat(kept, 1)).iter().all(|b| !b), "{mode:?}: kept mask");
-        assert!(max_rel_diff(y_fwd.clone(), y_step.clone()) < dtype_tol(TOL), "{mode:?}: outputs");
+        assert!(max_rel_diff(y_fwd.clone(), y_step_bsd.clone()) < dtype_tol(TOL), "{mode:?}: outputs");
         assert!(cache_diff(c_fwd.clone(), c_step) < dtype_tol(TOL), "{mode:?}: caches");
-        let g_step = (y_step * w_loss.clone()).sum().backward();
+        let g_step = einsum!("bsd,bsd->", y_step_bsd, &w_loss_bsd).backward();
         // `forward` and `Gathered` skip stage 1 (None grad), while `Masked`
         // runs stage 1 and zeroes its contribution (Some(0) grad).
         for ((path, a), (_, b)) in param_grads(&net, &g_fwd).into_iter().zip(param_grads(&net, &g_step)) {
@@ -1368,9 +1369,9 @@ fn predictor_and_mixed_forward_and_step_have_the_same_gradients() {
     for (name, stages) in cases {
         let net = mixed_net(stages, &[6, 10], 10, &device);
         let x = randn([2, 12, 6], &device).require_grad();
-        let w = randn([2, 12, 6], &device);
+        let w_bsd = randn([2, 12, 6], &device);
 
-        let grads_of = |y: Tensor<3>| (y * w.clone()).sum().backward();
+        let grads_of = |y_bsd: Tensor<3>| einsum!("bsd,bsd->", y_bsd, &w_bsd).backward();
         let (y_fwd, _, _) = net.forward(x.clone(), None, ((), ()), None);
         let g_fwd = grads_of(y_fwd);
         assert!(param_grads(&net, &g_fwd).iter().any(|(p, _)| p.contains("Predictor.proj.weight")));
@@ -1501,7 +1502,8 @@ fn predictor_force_last_closes_the_last_real_position() {
 /// With a `Predictor` at stage 0, `force_end_on_start` forces `p = 1.0` on
 /// the last start embedding in both `forward_opened` and `prime`. Outputs,
 /// caches and gradients match across 1-stage `Predictor` and 2-stage mixed
-/// `[Predictor, Cosine]` in both step modes.
+/// `[Predictor, Cosine]` in both step modes. The subscript `v` is the
+/// vocabulary axis.
 #[test]
 fn predictor_force_end_on_start_matches_prime_then_steps() {
     let device = test_device().autodiff();
@@ -1554,23 +1556,23 @@ fn predictor_force_end_on_start_matches_prime_then_steps() {
         let ids = Tensor::<2, Int>::random([2, 7], Distribution::Uniform(0.0, 11.0), &device);
         let flags = Tensor::<2, Int>::zeros([2, 7], &device);
         let x = Tensor::stack::<3>(vec![ids, flags], 2);
-        let (logits_fwd, c_fwd, routing) = net.forward_opened(x.clone(), ((), ()), None);
+        let (logits_fwd_bsv, c_fwd, routing) = net.forward_opened(x.clone(), ((), ()), None);
         let forced_col = bools(routing[0].kept_bs.clone().narrow(1, n_start - 1, 1));
         assert!(forced_col.iter().all(|&b| b), "{name}: last start embedding must be kept");
 
-        let w = randn([2, 8, 12], &device);
-        let g_fwd = (logits_fwd.clone().narrow(1, n_start - 1, 8) * w.clone()).sum().backward();
+        let w_bsv = randn([2, 8, 12], &device);
+        let g_fwd = einsum!("bsv,bsv->", logits_fwd_bsv.clone().narrow(1, n_start - 1, 8), &w_bsv).backward();
 
         for mode in [StepMode::Masked, StepMode::Gathered] {
             let tag = format!("{name}, n_start={n_start}, {mode:?}");
-            let (logits_step, caches) = prime_then_step(&net, x.clone(), mode);
+            let (logits_step_bsv, caches) = prime_then_step(&net, x.clone(), mode);
             assert!(
-                max_rel_diff(logits_fwd.clone().narrow(1, n_start - 1, 8), logits_step.clone())
+                max_rel_diff(logits_fwd_bsv.clone().narrow(1, n_start - 1, 8), logits_step_bsv.clone())
                     < dtype_tol(TOL),
                 "{tag}: logits"
             );
             assert!(cache_diff(c_fwd.clone(), caches) < dtype_tol(TOL), "{tag}: caches");
-            let g_step = (logits_step * w.clone()).sum().backward();
+            let g_step = einsum!("bsv,bsv->", logits_step_bsv, &w_bsv).backward();
             assert_param_grads_match(&net, &g_fwd, &g_step, false, &tag);
         }
     }
@@ -2282,19 +2284,19 @@ fn extended_routers_forward_step_window_and_grad_parity() {
             }
         }
         let x = randn([2, 16, 8], &device).require_grad();
-        let w = randn([2, 16, 8], &device);
+        let w_bsd = randn([2, 16, 8], &device);
 
         // forward == step (outputs, caches, kept_bs, gradients)
-        let (y_fwd, c_fwd, routing) = net.forward(x.clone(), None, ((), ()), None);
+        let (y_fwd_bsd, c_fwd, routing) = net.forward(x.clone(), None, ((), ()), None);
         let kept0 = bools(routing[0].kept_bs.clone());
-        let g_fwd = (y_fwd.clone() * w.clone()).sum().backward();
+        let g_fwd = einsum!("bsd,bsd->", &y_fwd_bsd, &w_bsd).backward();
         for mode in [StepMode::Masked, StepMode::Gathered] {
             let tag = format!("{kind:?}, {mode:?}");
-            let (y_step, c_step, kept) = step_unrolled(&net, x.clone(), None, mode);
+            let (y_step_bsd, c_step, kept) = step_unrolled(&net, x.clone(), None, mode);
             assert_eq!(kept0, bools(Tensor::cat(kept, 1)), "{tag}: kept_bs");
-            assert!(max_rel_diff(y_fwd.clone(), y_step.clone()) < dtype_tol(TOL), "{tag}: outputs");
+            assert!(max_rel_diff(y_fwd_bsd.clone(), y_step_bsd.clone()) < dtype_tol(TOL), "{tag}: outputs");
             assert!(cache_diff(c_fwd.clone(), c_step) < dtype_tol(TOL), "{tag}: caches");
-            let g_step = (y_step * w.clone()).sum().backward();
+            let g_step = einsum!("bsd,bsd->", y_step_bsd, &w_bsd).backward();
             assert_param_grads_match(&net, &g_fwd, &g_step, false, &tag);
         }
 
@@ -2357,10 +2359,10 @@ fn gated_dechunk_identity_init_and_step_parity() {
             })
         });
     }
-    let w = randn([2, 10, 8], &device);
-    let (y_fwd, c_fwd, routing) = net.forward(x.clone(), None, ((), ()), None);
+    let w_bsd = randn([2, 10, 8], &device);
+    let (y_fwd_bsd, c_fwd, routing) = net.forward(x.clone(), None, ((), ()), None);
     assert!(bools(routing[0].kept_bs.clone()).iter().any(|&b| b), "the stage must keep a position");
-    let g_fwd = (y_fwd.clone() * w.clone()).sum().backward();
+    let g_fwd = einsum!("bsd,bsd->", &y_fwd_bsd, &w_bsd).backward();
     assert!(
         grad_max_abs(&net, &g_fwd, "stages.0.dechunk_gate.weight").unwrap() > dtype_tol(1e-6),
         "dechunk_gate.weight must receive gradient"
@@ -2370,10 +2372,10 @@ fn gated_dechunk_identity_init_and_step_parity() {
         "dechunk_gate.bias must receive gradient"
     );
     for mode in [StepMode::Masked, StepMode::Gathered] {
-        let (y_step, c_step, _) = step_unrolled(&net, x.clone(), None, mode);
-        assert!(max_rel_diff(y_fwd.clone(), y_step.clone()) < dtype_tol(TOL), "{mode:?}: outputs");
+        let (y_step_bsd, c_step, _) = step_unrolled(&net, x.clone(), None, mode);
+        assert!(max_rel_diff(y_fwd_bsd.clone(), y_step_bsd.clone()) < dtype_tol(TOL), "{mode:?}: outputs");
         assert!(cache_diff(c_fwd.clone(), c_step) < dtype_tol(TOL), "{mode:?}: caches");
-        let g_step = (y_step * w.clone()).sum().backward();
+        let g_step = einsum!("bsd,bsd->", y_step_bsd, &w_bsd).backward();
         assert_param_grads_match(&net, &g_fwd, &g_step, false, &format!("gated_dechunk {mode:?}"));
     }
     let _ = &mut base_shape;
@@ -2416,16 +2418,16 @@ fn width_proj_zero_init_and_step_parity() {
             });
         }
     }
-    let w = randn([2, 12, 6], &device);
-    let (y_fwd, c_fwd, _) = net.forward(x.clone(), None, ((), ()), None);
-    let g_fwd = (y_fwd.clone() * w.clone()).sum().backward();
+    let w_bsd = randn([2, 12, 6], &device);
+    let (y_fwd_bsd, c_fwd, _) = net.forward(x.clone(), None, ((), ()), None);
+    let g_fwd = einsum!("bsd,bsd->", &y_fwd_bsd, &w_bsd).backward();
     assert!(grad_max_abs(&net, &g_fwd, "main.up_proj.weight").unwrap() > dtype_tol(1e-6));
     assert!(grad_max_abs(&net, &g_fwd, "main.down_proj.weight").unwrap() > dtype_tol(1e-6));
     for mode in [StepMode::Masked, StepMode::Gathered] {
-        let (y_step, c_step, _) = step_unrolled(&net, x.clone(), None, mode);
-        assert!(max_rel_diff(y_fwd.clone(), y_step.clone()) < dtype_tol(TOL), "{mode:?}: outputs");
+        let (y_step_bsd, c_step, _) = step_unrolled(&net, x.clone(), None, mode);
+        assert!(max_rel_diff(y_fwd_bsd.clone(), y_step_bsd.clone()) < dtype_tol(TOL), "{mode:?}: outputs");
         assert!(cache_diff(c_fwd.clone(), c_step) < dtype_tol(TOL), "{mode:?}: caches");
-        let g_step = (y_step * w.clone()).sum().backward();
+        let g_step = einsum!("bsd,bsd->", y_step_bsd, &w_bsd).backward();
         assert_param_grads_match(&net, &g_fwd, &g_step, false, &format!("width_proj {mode:?}"));
     }
 }
@@ -2552,7 +2554,7 @@ fn chunk_cap_single_stage_matches_prefix_outputs_and_gradients() {
 
         // Two rows in one batch so both overflowing and shorter sequences run together.
         let x = randn([2, 14, 8], &device);
-        let w = randn([2, 14, 8], &device);
+        let w_bsd = randn([2, 14, 8], &device);
 
         // Uncapped override disables the default stage cap.
         let (y_uncapped, _, r_uncapped) =
@@ -2581,22 +2583,23 @@ fn chunk_cap_single_stage_matches_prefix_outputs_and_gradients() {
 
             // Single-row capped run matches an uncapped run on `0..len` on outputs and gradients.
             let xb = x.clone().narrow(0, b, 1);
-            let wb = w.clone().narrow(0, b, 1);
-            let (yb_cap, _, rb_cap) = net.forward(xb.clone(), None, ((), ()), None);
+            let wb_bsd = w_bsd.clone().narrow(0, b, 1);
+            let (yb_cap_bsd, _, rb_cap) = net.forward(xb.clone(), None, ((), ()), None);
             let pb = rb_cap[0].pad_bs.clone().unwrap();
-            let real_b = pb.bool_not().float().unsqueeze_dim::<3>(2);
-            let loss_cap = (yb_cap.clone() * wb.clone() * real_b).sum() + rb_cap[0].ratio_loss(3.0).sum();
+            let real_b_bs = pb.bool_not().float();
+            let loss_cap =
+                einsum!("bsd,bsd,bs->", &yb_cap_bsd, &wb_bsd, real_b_bs) + rb_cap[0].ratio_loss(3.0).sum();
             let g_cap = loss_cap.backward();
 
             let x_short = xb.narrow(1, 0, len);
-            let w_short = wb.narrow(1, 0, len);
-            let (yb_ref, _, rb_ref) =
+            let w_short_bsd = wb_bsd.narrow(1, 0, len);
+            let (yb_ref_bsd, _, rb_ref) =
                 net.forward_with_caps(x_short, None, ((), ()), None, &[None]);
-            let loss_ref = (yb_ref.clone() * w_short).sum() + rb_ref[0].ratio_loss(3.0).sum();
+            let loss_ref = einsum!("bsd,bsd->", &yb_ref_bsd, w_short_bsd) + rb_ref[0].ratio_loss(3.0).sum();
             let g_ref = loss_ref.backward();
 
             assert!(
-                max_rel_diff(yb_cap.narrow(1, 0, len), yb_ref) < dtype_tol(TOL),
+                max_rel_diff(yb_cap_bsd.narrow(1, 0, len), yb_ref_bsd) < dtype_tol(TOL),
                 "{tag} row {b}: prefix outputs must match shorter uncapped sequence",
             );
             assert_eq!(
@@ -2625,9 +2628,9 @@ fn chunk_cap_two_stage_propagates_inner_truncation_upward() {
     bias_routers_high(&mut net, 1.5);
 
     let x = randn([1, 16, 6], &device);
-    let w = randn([1, 16, 6], &device);
+    let w_bsd = randn([1, 16, 6], &device);
 
-    let (y_cap, _, r_cap) = net.forward(x.clone(), None, ((), ()), None);
+    let (y_cap_bsd, _, r_cap) = net.forward(x.clone(), None, ((), ()), None);
     let pad0 = r_cap[0].pad_bs.clone().expect("stage 1 overflow must propagate to stage 0 pad_bs");
     let len0 = valid_lengths(&pad0)[0];
     assert!(len0 > 0 && len0 < 16, "expected stage-1 truncation inside 1..16, got {len0}");
@@ -2638,21 +2641,21 @@ fn chunk_cap_two_stage_propagates_inner_truncation_upward() {
     let kept0 = bools(r_cap[0].kept_bs.clone());
     assert!(kept0[len0..].iter().all(|&k| !k), "stage 0 masked tail must have kept = false");
 
-    let real0 = pad0.bool_not().float().unsqueeze_dim::<3>(2);
-    let loss_cap = (y_cap.clone() * w.clone() * real0).sum()
+    let real0_bs = pad0.bool_not().float();
+    let loss_cap = einsum!("bsd,bsd,bs->", &y_cap_bsd, &w_bsd, real0_bs)
         + r_cap[0].ratio_loss(2.0).sum()
         + r_cap[1].ratio_loss(2.0).sum();
     let g_cap = loss_cap.backward();
 
-    let (y_ref, _, r_ref) =
+    let (y_ref_bsd, _, r_ref) =
         net.forward_with_caps(x.narrow(1, 0, len0), None, ((), ()), None, &[None, None]);
-    let loss_ref = (y_ref.clone() * w.narrow(1, 0, len0)).sum()
+    let loss_ref = einsum!("bsd,bsd->", &y_ref_bsd, w_bsd.narrow(1, 0, len0))
         + r_ref[0].ratio_loss(2.0).sum()
         + r_ref[1].ratio_loss(2.0).sum();
     let g_ref = loss_ref.backward();
 
     assert!(
-        max_rel_diff(y_cap.narrow(1, 0, len0), y_ref) < dtype_tol(TOL),
+        max_rel_diff(y_cap_bsd.narrow(1, 0, len0), y_ref_bsd) < dtype_tol(TOL),
         "2-stage prefix outputs must match shorter uncapped sequence",
     );
     assert_eq!(
@@ -2701,13 +2704,13 @@ fn chunk_cap_variants_zero_cap_forward_main_and_vocab_opened() {
         let x2 = randn([2, 12, 6], &device);
         // BatchTokens(6) on batch=2 gives limit 3 per row on stage 0. Fraction(0.5) on stage 1 gives limit 2.
         let caps = [Some(ChunkCap::BatchTokens(6)), Some(ChunkCap::Fraction(0.5))];
-        let (y_main, pad_main, _, r_main) =
+        let (y_main_bsd, pad_main, _, r_main) =
             dl_net.forward_main_with_caps(x2.clone(), None, ((), ()), None, &caps);
-        assert!(y_main.dims()[1] <= 2, "{dg:?}: inner main length must obey stage 1 cap");
+        assert!(y_main_bsd.dims()[1] <= 2, "{dg:?}: inner main length must obey stage 1 cap");
         assert!(r_main[0].pad_bs.is_some(), "{dg:?}: truncation must mark routing[0].pad_bs");
         let loss = match pad_main {
-            Some(p) => (y_main * p.bool_not().float().unsqueeze_dim::<3>(2)).sum(),
-            None => y_main.sum(),
+            Some(pad_bs) => einsum!("bsd,bs->", y_main_bsd, pad_bs.bool_not().float()),
+            None => y_main_bsd.sum(),
         } + r_main[0].ratio_loss(2.0).sum()
             + r_main[1].ratio_loss(2.0).sum();
         let _grads = loss.backward();
@@ -2755,7 +2758,7 @@ fn chunk_cap_works_with_bidirectional_blocks() {
     }
 
     let x = randn([2, 12, 6], &device);
-    let (y, _, routing) = net.forward(x, None, ((), ()), None);
+    let (y_bsd, _, routing) = net.forward(x, None, ((), ()), None);
     let pad = routing[0].pad_bs.clone().expect("bidi H-Net must truncate overflowing rows");
     for (b, &len) in valid_lengths(&pad).iter().enumerate() {
         assert!(len < 12, "row {b}: expected truncation under high router bias");
@@ -2764,8 +2767,8 @@ fn chunk_cap_works_with_bidirectional_blocks() {
     for b in 0..2 {
         assert_eq!(kept[b * 12..(b + 1) * 12].iter().filter(|&&k| k).count(), 3);
     }
-    let real = pad.bool_not().float().unsqueeze_dim::<3>(2);
-    let loss = (y * real).sum() + routing[0].ratio_loss(2.0).sum();
+    let real_bs = pad.bool_not().float();
+    let loss = einsum!("bsd,bs->", y_bsd, real_bs) + routing[0].ratio_loss(2.0).sum();
     let grads = loss.backward();
     let Router::MlpPredictor(r) = &net.stages[0].router else { unreachable!() };
     let bias_grad = r.fc2.bias.as_ref().unwrap().val().grad(&grads).expect("router bias gradient");
@@ -2881,11 +2884,13 @@ fn force_keep_all_exercises_stage_caps_and_keeps_router_gradients() {
         net.forward_main_with_caps(x.clone(), None, ((), ()), Some(pad_in.clone()), &caps);
     assert_eq!(y_main_cap.dims()[1], 3);
 
-    let (y_fwd, _, r_fwd) = net.forward_with_caps(x, None, ((), ()), Some(pad_in), &caps);
+    let (y_fwd_bsd, _, r_fwd) = net.forward_with_caps(x, None, ((), ()), Some(pad_in), &caps);
     let pad0 = r_fwd[0].pad_bs.clone().expect("caps truncate overflowing rows");
     assert_eq!(valid_lengths(&pad0), vec![3, 3]);
-    let real0 = pad0.bool_not().float().unsqueeze_dim::<3>(2);
-    let loss = (y_fwd * real0).sum() + r_fwd[0].ratio_loss(2.0).sum() + r_fwd[1].ratio_loss(2.0).sum();
+    let real0_bs = pad0.bool_not().float();
+    let loss = einsum!("bsd,bs->", y_fwd_bsd, real0_bs)
+        + r_fwd[0].ratio_loss(2.0).sum()
+        + r_fwd[1].ratio_loss(2.0).sum();
     let grads = loss.backward();
     let g_router0 = grad_max_abs(&net, &grads, "stages.0.router.Predictor.proj.bias").unwrap();
     let g_router1 = grad_max_abs(&net, &grads, "stages.1.router.Predictor.proj.bias").unwrap();
@@ -3085,9 +3090,9 @@ fn a_mixed_hnet_forward_and_step_have_the_same_gradients() {
     let device = test_device().autodiff();
     let net = mixed_stacks_net(RoutingMode::Start, &device);
     let x = randn([2, 10, MIXED_WIDTHS[0]], &device).require_grad();
-    let w = randn([2, 10, MIXED_WIDTHS[0]], &device);
+    let w_bsd = randn([2, 10, MIXED_WIDTHS[0]], &device);
 
-    let grads_of = |y: Tensor<3>| (y * w.clone()).sum().backward();
+    let grads_of = |y_bsd: Tensor<3>| einsum!("bsd,bsd->", y_bsd, &w_bsd).backward();
     let (y_fwd, _, _) = net.forward(x.clone(), None, MIXED_OPTIONS, None);
     let g_fwd = grads_of(y_fwd);
     let (y_step, _, _) = step_unrolled(&net, x.clone(), None, StepMode::Masked);

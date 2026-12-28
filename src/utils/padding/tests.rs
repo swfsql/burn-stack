@@ -12,7 +12,7 @@ use crate::utils::test_helpers::{dtype_tol, max_rel_diff};
 use crate::utils::{ClassCursor, ClassCursors, ClassLatent, ClassToken, GradHorizon};
 use burn::module::{ModuleVisitor, Param};
 use burn::prelude::*;
-use burn::tensor::{Distribution, Gradients};
+use burn::tensor::{Distribution, Gradients, einsum};
 use crate::utils::test_helpers::test_device;
 
 const D_MODEL: usize = 8;
@@ -144,25 +144,25 @@ fn check_each_row_alone<M: Module>(
     let padded_positions = positions(padded);
     let width = y.dims()[2];
     assert_eq!(y.dims(), [batch, padded_positions.len(), width]);
-    let weight =
+    let weight_sd =
         Tensor::<2>::random([padded_positions.len(), width], Distribution::Normal(0.0, 1.0), &device);
 
     let mut loss_padded = Tensor::<1>::zeros([1], &device);
     let mut loss_solo = Tensor::<1>::zeros([1], &device);
     for (b, &len) in lens.iter().enumerate() {
-        let (y_solo, caches_solo) = forward(x.clone().narrow(0, b, 1).narrow(1, 0, len), None);
+        let (y_solo_bsd, caches_solo) = forward(x.clone().narrow(0, b, 1).narrow(1, 0, len), None);
         let owned = positions(len);
         let idx = indices(&padded_positions, &owned, &device);
-        let y_owned = y.clone().narrow(0, b, 1).select(1, idx.clone());
-        let diff = max_rel_diff(y_owned.clone(), y_solo.clone());
+        let y_owned_bsd = y.clone().narrow(0, b, 1).select(1, idx.clone());
+        let diff = max_rel_diff(y_owned_bsd.clone(), y_solo_bsd.clone());
         assert!(diff < dtype_tol(TOL), "row {b} (length {len}): its positions differ by {diff}");
         for (l, (c, c_solo)) in caches.iter().zip(&caches_solo).enumerate() {
             let diff = max_rel_diff(c.state_bd.clone().narrow(0, b, 1), c_solo.state_bd.clone());
             assert!(diff < dtype_tol(TOL), "row {b} (length {len}): cache {l} differs by {diff}");
         }
-        let weight = weight.clone().select(0, idx).unsqueeze::<3>();
-        loss_padded = loss_padded + (y_owned * weight.clone()).sum();
-        loss_solo = loss_solo + (y_solo * weight).sum();
+        let owned_sd = weight_sd.clone().select(0, idx);
+        loss_padded = loss_padded + einsum!("bsd,sd->", y_owned_bsd, &owned_sd);
+        loss_solo = loss_solo + einsum!("bsd,sd->", y_solo_bsd, owned_sd);
     }
     assert_grads_match(
         param_grads(module, &loss_padded.backward()),

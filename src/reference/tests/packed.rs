@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::block_contract::cache_row;
+use burn::tensor::einsum;
 
 /// The block gives the reset alignment of its config, which is 1 by default.
 #[test]
@@ -265,7 +266,8 @@ const SEGMENT_LENS: [&[usize]; 2] = [&[5, 9, 1], &[12, 3]];
 /// - the logits of each opening slot and of each real token of each segment,
 /// - the gradients of each parameter, of one loss over those logits.
 ///
-/// It runs over the Standard residuals and over Multi-Gate Residuals.
+/// It runs over the Standard residuals and over Multi-Gate Residuals. The
+/// subscript `v` is the vocabulary axis.
 #[test]
 fn a_packed_vocab_network_has_the_logits_and_gradients_of_each_segment_alone() {
     const VOCAB: usize = 11;
@@ -338,12 +340,12 @@ fn a_packed_vocab_network_has_the_logits_and_gradients_of_each_segment_alone() {
         for (b, lens) in SEGMENT_LENS.iter().enumerate() {
             for (s, (&len, &start)) in lens.iter().zip(&starts[b]).enumerate() {
                 let segment = Tensor::<1, Int>::from_ints(pairs(b, s, len).as_slice(), &device).reshape([1, len, 2]);
-                let (alone, _) = net.forward(segment, None, (), None, None);
-                let in_row = segment_of(logits.clone(), b, start, start + lead + len);
-                assert_same_outputs(alone.clone(), in_row.clone(), &format!("{label}, row {b}, the segment at {start}"));
-                let w = segment_of(weight.clone(), b, start, start + lead + len);
-                loss_packed = loss_packed + (in_row * w.clone()).sum();
-                loss_alone = loss_alone + (alone * w).sum();
+                let (alone_bsv, _) = net.forward(segment, None, (), None, None);
+                let in_row_bsv = segment_of(logits.clone(), b, start, start + lead + len);
+                assert_same_outputs(alone_bsv.clone(), in_row_bsv.clone(), &format!("{label}, row {b}, the segment at {start}"));
+                let w_bsv = segment_of(weight.clone(), b, start, start + lead + len);
+                loss_packed = loss_packed + einsum!("bsv,bsv->", in_row_bsv, &w_bsv);
+                loss_alone = loss_alone + einsum!("bsv,bsv->", alone_bsv, w_bsv);
             }
         }
         // Under Multi-Gate, the β gate of the first layer can get no gradient.

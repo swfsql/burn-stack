@@ -1,6 +1,6 @@
 use super::*;
 use burn::module::Param;
-use burn::tensor::Distribution;
+use burn::tensor::{Distribution, einsum};
 use crate::utils::test_helpers::test_device;
 
 /// A half-precision input computes the formula `x / √(max(mean(x²), ε))`
@@ -33,12 +33,12 @@ fn a_half_input_computes_the_formula_at_each_scale() {
                 let norm = RmsNormConfig::new(width).init(&device.clone().autodiff());
                 let draw = || Tensor::<2>::random([rows, width], Distribution::Normal(0.0, 1.0), &device);
                 let x = (draw() * scale).cast(dtype);
-                let h = draw().clamp(-5.0, 5.0).cast(dtype);
-                let (xs, hs) = (host(x.clone()), host(h.clone()));
+                let h_bd = draw().clamp(-5.0, 5.0).cast(dtype);
+                let (xs, hs) = (host(x.clone()), host(h_bd.clone()));
                 let x = Param::from_tensor(Tensor::from_inner(x));
-                let y = norm.forward(x.val());
-                let grads = (y.clone() * Tensor::from_inner(h)).sum().backward();
-                let ys = host(y.inner());
+                let y_bd = norm.forward(x.val());
+                let grads = einsum!("bd,bd->", &y_bd, Tensor::from_inner(h_bd)).backward();
+                let ys = host(y_bd.inner());
                 let gs = host(x.val().grad(&grads).expect("grad exists"));
                 let (mut err_y, mut size_y, mut err_g, mut size_g) = (0f64, 0f64, 0f64, 0f64);
                 for r in 0..rows {
