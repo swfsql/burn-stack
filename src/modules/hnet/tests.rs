@@ -92,6 +92,26 @@ fn assert_every_stage_keeps(routing: &[Routing], tag: &str) {
     }
 }
 
+/// Panic unless each stage keeps, in at least one row, a position with
+/// `pₖ < 1`.
+///
+/// `ScaleKeptSte` and `SmoothDownsampled` send the task gradient to the router
+/// only through `pₖ` of the kept positions. `force_last` sets `pₖ = 1` as a
+/// constant (no gradient), and a router `pₖ` that is exactly 1 has a zero
+/// slope. When a stage keeps no other position, its router gets a zero
+/// gradient, below the `dtype_tol(1e-6)` that the tests ask for. The same
+/// helper is in `reference/tests/forward_only.rs`.
+fn assert_every_stage_keeps_a_router_decision(routing: &[Routing], tag: &str) {
+    for (s, r) in routing.iter().enumerate() {
+        let kept = bools(r.kept_bs.clone());
+        let p: Vec<f32> = r.prob_bs.clone().into_data().iter::<f32>().collect();
+        assert!(
+            kept.iter().zip(&p).any(|(&k, &p)| k && p < 1.0),
+            "{tag}: stage {s} keeps only positions with p = 1, so its router gets no task gradient"
+        );
+    }
+}
+
 fn bools<const D: usize>(t: Tensor<D, Bool>) -> Vec<bool> {
     t.int().into_data().iter::<i64>().map(|v| v != 0).collect()
 }
@@ -2118,6 +2138,10 @@ fn grad_max_abs(net: &Net, grads: &Gradients, needle: &str) -> Option<f32> {
 #[test]
 fn downsample_grad_none_sends_no_task_gradient_to_router() {
     let device = test_device().autodiff();
+    // The encoders and the main stack get a task gradient only when each
+    // stage keeps a position (`assert_every_stage_keeps`). With seed 0, each
+    // stage keeps one.
+    let _draws = FixedDraws::new(&device, 0);
     let shape = decoderless_shape(&[
         (RoutingMode::End, RouterKind::Cosine, DownsampleGrad::None),
         (RoutingMode::End, RouterKind::Predictor, DownsampleGrad::None),
@@ -2126,8 +2150,9 @@ fn downsample_grad_none_sends_no_task_gradient_to_router() {
     activate_predictors(&mut net.stages);
 
     let x = randn([2, 24, 6], &device);
-    let (y_main, pad_main, _, _) = net.forward_main(x, None, ((), ()), None);
+    let (y_main, pad_main, _, r_main) = net.forward_main(x, None, ((), ()), None);
     let [b, k, d] = y_main.dims();
+    assert_every_stage_keeps(&r_main, "None");
     assert!(k > 0, "expected active chunks");
     let grads = masked_main_loss(y_main, pad_main.as_ref(), randn([b, k, d], &device)).backward();
 
@@ -2151,6 +2176,10 @@ fn downsample_grad_none_sends_no_task_gradient_to_router() {
 #[test]
 fn downsample_grad_scale_kept_ste_routes_task_gradients_to_every_stage_router() {
     let device = test_device().autodiff();
+    // With random draws, a stage can keep only the `force_last` positions
+    // (`assert_every_stage_keeps_a_router_decision`). With seed 0, each stage
+    // keeps a router decision.
+    let _draws = FixedDraws::new(&device, 0);
     let shape = decoderless_shape(&[
         (RoutingMode::End, RouterKind::Cosine, DownsampleGrad::ScaleKeptSte),
         (RoutingMode::End, RouterKind::Predictor, DownsampleGrad::ScaleKeptSte),
@@ -2164,10 +2193,11 @@ fn downsample_grad_scale_kept_ste_routes_task_gradients_to_every_stage_router() 
     }
 
     let x = randn([2, 24, 6], &device);
-    let (y_ste, pad_ste, c_ste, _) = net.forward_main(x.clone(), None, ((), ()), None);
+    let (y_ste, pad_ste, c_ste, r_ste) = net.forward_main(x.clone(), None, ((), ()), None);
     let (y_plain, _, c_plain, _) = plain.forward_main(x, None, ((), ()), None);
     let [b, k, d] = y_ste.dims();
     assert!(k > 0, "expected active chunks");
+    assert_every_stage_keeps_a_router_decision(&r_ste, "ScaleKeptSte");
 
     // Forward value of `STE(P_k)` is 1.0, so outputs and caches match `None`.
     assert!(max_rel_diff(y_plain, y_ste.clone()) < dtype_tol(TOL), "STE forward matches None");
@@ -2201,6 +2231,10 @@ fn downsample_grad_scale_kept_ste_routes_task_gradients_to_every_stage_router() 
 #[test]
 fn downsample_grad_smooth_downsampled_routes_task_gradients_and_carries_state() {
     let device = test_device().autodiff();
+    // With random draws, a stage can keep only the `force_last` positions
+    // (`assert_every_stage_keeps_a_router_decision`). With seed 0, each stage
+    // keeps a router decision.
+    let _draws = FixedDraws::new(&device, 0);
     let mut shape = decoderless_shape(&[
         (RoutingMode::End, RouterKind::Cosine, DownsampleGrad::SmoothDownsampled),
         (RoutingMode::End, RouterKind::Predictor, DownsampleGrad::SmoothDownsampled),
@@ -2216,10 +2250,11 @@ fn downsample_grad_smooth_downsampled_routes_task_gradients_and_carries_state() 
     }
 
     let x = randn([2, 24, 6], &device);
-    let (y_sm, pad_sm, _, _) = net.forward_main(x.clone(), None, ((), ()), None);
+    let (y_sm, pad_sm, _, r_sm) = net.forward_main(x.clone(), None, ((), ()), None);
     let (y_plain, _, _, _) = plain.forward_main(x.clone(), None, ((), ()), None);
     let [b, k, d] = y_sm.dims();
     assert!(k > 0, "expected active chunks");
+    assert_every_stage_keeps_a_router_decision(&r_sm, "SmoothDownsampled");
     if y_plain.dims() == y_sm.dims() {
         assert!(
             max_rel_diff(y_plain, y_sm.clone()) > dtype_tol(1e-3),
@@ -2371,6 +2406,9 @@ fn extended_routers_forward_step_window_and_grad_parity() {
 #[test]
 fn gated_dechunk_identity_init_and_step_parity() {
     let device = test_device().autodiff();
+    // With random draws, the stage can keep no position, even with the router
+    // bias below (`assert_every_stage_keeps`). With seed 0, it keeps positions.
+    let _draws = FixedDraws::new(&device, 0);
     let mut base_shape = shape_with_routers(&[(RoutingMode::End, RouterKind::DeltaMlp)]);
     let mut gated_shape = base_shape.clone();
     gated_shape.stages[0].gated_dechunk = true;
@@ -2412,7 +2450,7 @@ fn gated_dechunk_identity_init_and_step_parity() {
     }
     let w_bsd = randn([2, 10, 8], &device);
     let (y_fwd_bsd, c_fwd, routing) = net.forward(x.clone(), None, ((), ()), None);
-    assert!(bools(routing[0].kept_bs.clone()).iter().any(|&b| b), "the stage must keep a position");
+    assert_every_stage_keeps(&routing, "gated_dechunk");
     let g_fwd = einsum!("bsd,bsd->", &y_fwd_bsd, &w_bsd).backward();
     assert!(
         grad_max_abs(&net, &g_fwd, "stages.0.dechunk_gate.weight").unwrap() > dtype_tol(1e-6),
@@ -2438,6 +2476,11 @@ fn gated_dechunk_identity_init_and_step_parity() {
 #[test]
 fn width_proj_zero_init_and_step_parity() {
     let device = test_device().autodiff();
+    // With random draws, the stage can keep no position, even with the router
+    // bias below. Then `forward` does not run the main stack and its
+    // projections get no gradient (`assert_every_stage_keeps`). With seed 0,
+    // the stage keeps positions.
+    let _draws = FixedDraws::new(&device, 0);
     let mut hnet_shape = shape_with_routers(&[(RoutingMode::End, RouterKind::DeltaMlp)]);
     hnet_shape.width_proj = true;
 
@@ -2470,7 +2513,8 @@ fn width_proj_zero_init_and_step_parity() {
         }
     }
     let w_bsd = randn([2, 12, 6], &device);
-    let (y_fwd_bsd, c_fwd, _) = net.forward(x.clone(), None, ((), ()), None);
+    let (y_fwd_bsd, c_fwd, routing) = net.forward(x.clone(), None, ((), ()), None);
+    assert_every_stage_keeps(&routing, "width_proj");
     let g_fwd = einsum!("bsd,bsd->", &y_fwd_bsd, &w_bsd).backward();
     assert!(grad_max_abs(&net, &g_fwd, "main.up_proj.weight").unwrap() > dtype_tol(1e-6));
     assert!(grad_max_abs(&net, &g_fwd, "main.down_proj.weight").unwrap() > dtype_tol(1e-6));
