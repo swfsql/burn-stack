@@ -227,6 +227,29 @@ fn ratio_loss_is_one_at_the_target() {
     assert!((loss - 1.0).abs() < dtype_tol(1e-5), "loss = {loss}");
 }
 
+/// With f16 probabilities, `fractions` sums and divides in f32. `F` and `G`
+/// are the f64 values to within one f16 rounding. The sum of the 4000 real
+/// probabilities (about 1200) is above 1024, where the spacing of f16 is 1.
+#[test]
+fn fractions_of_f16_probabilities_sum_in_f32() {
+    use burn::tensor::FloatDType;
+    let device = test_device();
+    let (seq, real) = (4096, 4000);
+    let pad = Tensor::<1, Int>::arange(0..seq as i64, &device).greater_equal_elem(real as i64).reshape([1, seq]);
+    let p = Tensor::<2>::random([1, seq], Distribution::Uniform(0.2, 0.4), &device).cast(FloatDType::F16);
+    let kept = p.clone().greater_elem(0.3).bool_and(pad.clone().bool_not());
+    let ps: Vec<f64> = p.clone().into_data().try_into_vec_as().unwrap();
+    let want_g = ps[..real].iter().sum::<f64>() / real as f64;
+    let want_f = bools(kept.clone()).iter().filter(|&&k| k).count() as f64 / real as f64;
+
+    let routing = Routing { prob_bs: p, kept_bs: kept, pad_bs: Some(pad) };
+    let (f, g) = routing.fractions();
+    let (f, g) = (f.into_scalar::<f64>(), g.into_scalar::<f64>());
+    let half_ulp = f64::from(FloatDType::F16.finfo().epsilon) / 2.0;
+    assert!((g - want_g).abs() <= want_g * half_ulp, "G = {g}, want {want_g}");
+    assert!((f - want_f).abs() <= want_f * half_ulp, "F = {f}, want {want_f}");
+}
+
 /// The router starts a chunk at the first position of a new sequence, and
 /// only there. A call that continues a cache has no forced chunk start.
 #[test]

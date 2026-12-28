@@ -671,19 +671,23 @@ impl Routing {
     /// `(F, G)`, each `[1]`: the share of the real tokens that are kept
     /// positions, and the mean `p` over the real tokens. A call with no real
     /// token gives `0`.
+    ///
+    /// It computes in f32 when `prob_bs` is f16/bf16, the sums and the
+    /// divisions included. `F` and `G` are in the dtype of `prob_bs`.
     pub fn fractions(&self) -> (Tensor<1>, Tensor<1>) {
-        let kept_bs = self.kept_bs.clone().float();
-        match &self.pad_bs {
-            None => (kept_bs.mean(), self.prob_bs.clone().mean()),
+        let (prob_bs, dtype) = upcast(self.prob_bs.clone());
+        let kept_bs = self.kept_bs.clone().float().cast(prob_bs.dtype());
+        let (f, g) = match &self.pad_bs {
+            None => (kept_bs.mean(), prob_bs.mean()),
             Some(pad_bs) => {
-                let real_bs = pad_bs.clone().bool_not().float();
+                let real_bs = pad_bs.clone().bool_not().float().cast(prob_bs.dtype());
                 let n = real_bs.clone().sum().clamp_min(1.0);
                 let f = kept_bs.sum() / n.clone();
-                let real_bs = real_bs.cast(self.prob_bs.dtype());
-                let g = einsum!("bs,bs->", self.prob_bs.clone(), real_bs) / n;
+                let g = einsum!("bs,bs->", prob_bs, real_bs) / n;
                 (f, g)
             }
-        }
+        };
+        (downcast(f, dtype), downcast(g, dtype))
     }
 
     /// The ratio loss of the paper, toward a mean chunk length of `target`
