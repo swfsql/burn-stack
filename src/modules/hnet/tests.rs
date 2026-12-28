@@ -76,6 +76,44 @@ fn randn<const D: usize>(dims: [usize; D], device: &Device) -> Tensor<D> {
     Tensor::random(dims, Distribution::Normal(0.0, 1.0), device)
 }
 
+/// A guard that fixes the random draws of a test: it seeds the RNG of the
+/// device with `seed`. On drop, it seeds the RNG from entropy again, so the
+/// tests after it get new draws.
+///
+/// The RNG can be global to the process. Then the guard fixes the draws only
+/// when the tests run on one thread (`--test-threads=1`).
+struct FixedDraws(Device);
+
+impl FixedDraws {
+    fn new(device: &Device, seed: u64) -> Self {
+        device.seed(seed);
+        Self(device.clone())
+    }
+}
+
+impl Drop for FixedDraws {
+    fn drop(&mut self) {
+        use std::hash::{BuildHasher, RandomState};
+        self.0.seed(RandomState::new().hash_one(0u8));
+    }
+}
+
+/// Panic unless each stage keeps a position in at least one row.
+///
+/// When a stage keeps no position, `forward` does not run the stages inward
+/// of it or the main stack, so their parameters get no gradient. A `Masked`
+/// step runs them and gets a zero gradient (see
+/// `predictor_initial_prob_is_half_and_skips_when_empty`). A test that
+/// compares the gradients of the two calls needs this precondition.
+fn assert_every_stage_keeps(routing: &[Routing], tag: &str) {
+    for (s, r) in routing.iter().enumerate() {
+        assert!(
+            bools(r.kept_bs.clone()).iter().any(|&b| b),
+            "{tag}: stage {s} keeps no position, so `forward` does not run the main stack"
+        );
+    }
+}
+
 fn bools<const D: usize>(t: Tensor<D, Bool>) -> Vec<bool> {
     t.int().into_data().iter::<i64>().map(|v| v != 0).collect()
 }
@@ -980,6 +1018,9 @@ fn force_end_on_start_panics_without_stages() {
 #[test]
 fn force_end_on_start_matches_prime_then_steps() {
     let device = test_device().autodiff();
+    // With random draws, stage 1 can keep no position (`assert_every_stage_keeps`).
+    // With seed 0, each stage keeps a position.
+    let _draws = FixedDraws::new(&device, 0);
 
     // Deterministic forcing check with W_q = 0: only position `n_start - 1`
     // is kept at stage 0.
@@ -1022,6 +1063,7 @@ fn force_end_on_start_matches_prime_then_steps() {
         let (logits_fwd_bsv, c_fwd, routing) = net.forward_opened(x.clone(), ((), ()), None);
         let forced_col = bools(routing[0].kept_bs.clone().narrow(1, n_start - 1, 1));
         assert!(forced_col.iter().all(|&b| b), "last start embedding must be kept");
+        assert_every_stage_keeps(&routing, &format!("stages={n_stages}"));
 
         let w_bsv = randn([2, 8, 12], &device);
         let g_fwd = einsum!("bsv,bsv->", logits_fwd_bsv.clone().narrow(1, n_start - 1, 8), &w_bsv).backward();
@@ -1352,6 +1394,9 @@ fn predictor_and_mixed_forward_equals_step_unrolled() {
 #[test]
 fn predictor_and_mixed_forward_and_step_have_the_same_gradients() {
     let device = test_device().autodiff();
+    // With random draws, stage 1 can keep no position (`assert_every_stage_keeps`).
+    // With seed 0, each stage keeps a position.
+    let _draws = FixedDraws::new(&device, 0);
     let cases: [(&str, &[(RoutingMode, RouterKind)]); 3] = [
         (
             "pred-pred",
@@ -1372,7 +1417,8 @@ fn predictor_and_mixed_forward_and_step_have_the_same_gradients() {
         let w_bsd = randn([2, 12, 6], &device);
 
         let grads_of = |y_bsd: Tensor<3>| einsum!("bsd,bsd->", y_bsd, &w_bsd).backward();
-        let (y_fwd, _, _) = net.forward(x.clone(), None, ((), ()), None);
+        let (y_fwd, _, routing) = net.forward(x.clone(), None, ((), ()), None);
+        assert_every_stage_keeps(&routing, name);
         let g_fwd = grads_of(y_fwd);
         assert!(param_grads(&net, &g_fwd).iter().any(|(p, _)| p.contains("Predictor.proj.weight")));
         assert!(param_grads(&net, &g_fwd).iter().any(|(p, _)| p.contains("Predictor.proj.bias")));
@@ -1507,6 +1553,9 @@ fn predictor_force_last_closes_the_last_real_position() {
 #[test]
 fn predictor_force_end_on_start_matches_prime_then_steps() {
     let device = test_device().autodiff();
+    // With random draws, stage 1 can keep no position (`assert_every_stage_keeps`).
+    // With seed 0, each stage keeps a position.
+    let _draws = FixedDraws::new(&device, 0);
 
     // Zero-init 1-stage Predictor: only position `n_start - 1` is kept.
     let blocks1 = [RefBlockConfig::new(8)];
@@ -1559,6 +1608,7 @@ fn predictor_force_end_on_start_matches_prime_then_steps() {
         let (logits_fwd_bsv, c_fwd, routing) = net.forward_opened(x.clone(), ((), ()), None);
         let forced_col = bools(routing[0].kept_bs.clone().narrow(1, n_start - 1, 1));
         assert!(forced_col.iter().all(|&b| b), "{name}: last start embedding must be kept");
+        assert_every_stage_keeps(&routing, name);
 
         let w_bsv = randn([2, 8, 12], &device);
         let g_fwd = einsum!("bsv,bsv->", logits_fwd_bsv.clone().narrow(1, n_start - 1, 8), &w_bsv).backward();
