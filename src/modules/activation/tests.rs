@@ -148,6 +148,10 @@ fn fixed_bias_rejects_inf() {
 #[test]
 fn gated_mlp_activation_bias_parity_and_config() {
     let device = test_device();
+    // A bias that shifts the activation by `s` (the fixed `b`, or the channel
+    // mean) moves the output by `−fc2(s · value)`. The `> 1e-4` assert needs
+    // draws where that change is not near 0. Seed 0 fixes the draws.
+    let _draws = FixedDraws::new(&device, 0);
     let x = Tensor::<3>::random([2, 3, 16], Distribution::Normal(0.0, 1.0), &device);
     let base = GatedMlpConfig::new(16, 32).with_multiple_of(16).init(&device);
     let record = base.clone().into_record();
@@ -165,7 +169,7 @@ fn gated_mlp_activation_bias_parity_and_config() {
         let full = mlp.forward(x.clone());
         assert!(
             max_abs_diff(full.clone(), base_out.clone()) > 1e-4,
-            "bias {bias:?} must change GatedMlp output"
+            "bias {bias:?} must change GatedMlp output (the draws need |fc2(s · value)| > 1e-4)"
         );
         for t in 0..3 {
             let x_t: Tensor<2> = x.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
@@ -185,8 +189,13 @@ fn gated_mlp_activation_bias_parity_and_config() {
 #[test]
 fn rms_norm_gated_activation_bias_and_config() {
     let device = test_device();
+    // A bias that shifts the gate by `s` (the fixed `b`, or the channel mean)
+    // changes the output only through the gated values of `x`. The `> 1e-4`
+    // assert needs draws where that change is not near 0. Seed 0 fixes the
+    // draws.
+    let _draws = FixedDraws::new(&device, 0);
     let x = Tensor::<3>::random([2, 3, 16], Distribution::Normal(0.0, 1.0), &device);
-    let z = Tensor::<3>::random([2, 3, 16], Distribution::Normal(0.0, 1.0), &device);
+    let z =Tensor::<3>::random([2, 3, 16], Distribution::Normal(0.0, 1.0), &device);
 
     for norm_before_gate in [false, true] {
         let base = RmsNormGatedConfig::new(16)
@@ -208,7 +217,7 @@ fn rms_norm_gated_activation_bias_and_config() {
             let full = norm.forward(x.clone(), z.clone());
             assert!(
                 max_abs_diff(full.clone(), base_out.clone()) > 1e-4,
-                "bias {bias:?} must change RmsNormGated output"
+                "bias {bias:?} must change RmsNormGated output (the draws need a change above 1e-4)"
             );
             for t in 0..3 {
                 let x_t: Tensor<2> = x.clone().narrow(1, t, 1).squeeze_dim::<2>(1);
@@ -302,6 +311,10 @@ fn hnet_mlp_routers_activation_bias_parity() {
 #[test]
 fn ref_block_activation_bias_parity_and_config() {
     let device = test_device();
+    // A bias that shifts the gate by `s` (the fixed `b`, or the channel mean)
+    // moves the output by `−out_proj(s · state)`. The `> 1e-4` assert needs
+    // draws where that change is not near 0. Seed 0 fixes the draws.
+    let _draws = FixedDraws::new(&device, 0);
     let (batch, seq, d_model) = (2, 4, 12);
     let x = Tensor::<3>::random([batch, seq, d_model], Distribution::Normal(0.0, 1.0), &device);
     let base = RefBlockConfig::new(d_model).init(&device);
@@ -319,7 +332,7 @@ fn ref_block_activation_bias_parity_and_config() {
             block.block_forward(x.clone(), block.fresh_cache(batch, &device), (), None);
         assert!(
             max_abs_diff(full.clone(), base_out.clone()) > 1e-4,
-            "bias {bias:?} must change RefBlock output"
+            "bias {bias:?} must change RefBlock output (the draws need |out_proj(s · state)| > 1e-4)"
         );
 
         let mut cache = block.fresh_cache(batch, &device);
