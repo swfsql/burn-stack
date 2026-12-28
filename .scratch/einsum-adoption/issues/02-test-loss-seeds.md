@@ -66,3 +66,24 @@ and the `sum`, so `einsum!` gains nothing. S1-15 is an oracle and stays.
   (stream axis).
 - Left over: the flaky test needs fixed draws, or a router bias that makes
   each stage keep a position. That is a separate ticket.
+- Flaky test fixed in `08ff30c`. The cause is the test, not the code or
+  `einsum!`. With some draws, stage 1 (`Cosine`, `End`) of `pred-cos-2` keeps
+  no position (`plan.len == 0`). Then `forward` skips the main stack and
+  `hnet.main.pad_dimension` gets no gradient. A `Masked` step runs it and gets
+  a zero gradient.
+- Verified with `--features examples-common`: seeds 13, 40, 48, 65, 90 and 94
+  of 0-99 fail, each with `plan.len == 0` at stage 1. The same seeds fail at
+  `73a1f6a`, so tickets 01 and 02 did not cause it. Fails in 200 runs: 15 at
+  `73a1f6a`, 9 at `e6a3ad5`, 10 at `c2793b5`.
+- The same cause fails `force_end_on_start_matches_prime_then_steps` (4 in
+  200 seeds) and `predictor_and_mixed_forward_and_step_have_the_same_gradients`
+  (5 in 200). `08ff30c` fixes all three: `FixedDraws` seeds the RNG with 0,
+  and `assert_every_stage_keeps` states the precondition.
+- After the fix: each of the three tests passed 200 of 200 runs, and
+  `scripts/check.sh` passed (394 tests). The seed holds only with
+  `--test-threads=1`, as `scripts/check.sh` runs.
+- Not verified: the rate of the plain `cargo test --lib` (no
+  `examples-common`), and the plain run after the fix. Both draw from entropy,
+  so the 0 in 50 plain fails above is probably chance.
+- Left over: `chunk_cap_single_stage_matches_prefix_outputs_and_gradients`
+  fails 5 in 200 seeds ("test requires overflow"), another draw precondition.
