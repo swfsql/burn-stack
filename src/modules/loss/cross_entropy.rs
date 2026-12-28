@@ -14,6 +14,7 @@ use crate::utils::{div_eps, downcast, upcast};
 use burn::module::Module;
 use burn::prelude::*;
 use burn::tensor::activation::{log_softmax, softmax};
+use burn::tensor::einsum;
 
 /// Configuration to create a [`CrossEntropyLoss`] using the [`CrossEntropyLossConfig::init`].
 #[derive(Config, Debug)]
@@ -65,10 +66,12 @@ impl CrossEntropyLoss {
     ///
     /// - logits: `[batch_size, num_classes]`
     /// - targets: `[batch_size, num_classes]`
+    ///
+    /// The subscripts: `b` is `batch_size`, and `c` is `num_classes`.
     pub fn forward(&self, logits: Tensor<2>, targets: Tensor<2>) -> Tensor<1> {
         let (logits, half) = upcast(logits);
         let targets = targets.cast(logits.dtype());
-        let log_probs = if self.output_logits {
+        let log_probs_bc = if self.output_logits {
             // Numerically stable via log-softmax
             log_softmax(logits, 1)
         } else {
@@ -81,13 +84,13 @@ impl CrossEntropyLoss {
             (logits + eps).log()
         };
 
-        let targets = if self.target_logits {
+        let targets_bc = if self.target_logits {
             softmax(targets, 1)
         } else {
             targets
         };
 
-        downcast((targets * log_probs).sum_dim(1).mean().neg(), half)
+        downcast(einsum!("bc,bc->b", targets_bc, log_probs_bc).mean().neg(), half)
     }
 }
 

@@ -12,7 +12,7 @@ use crate::modules::{
     cache_detach,
 };
 use crate::reference::{RefBlock, RefBlockConfig, RefCache};
-use crate::utils::test_helpers::{dtype_tol, max_rel_diff, test_device};
+use crate::utils::test_helpers::{dtype_tol, max_abs_diff, max_rel_diff, test_device};
 use burn::module::{ModuleVisitor, Param};
 use burn::tensor::{Distribution, Gradients};
 
@@ -150,6 +150,27 @@ fn smooth_equals_the_sequential_ema() {
     assert!(max_rel_diff(got.clone(), want) < dtype_tol(TOL));
     let last = got.narrow(1, k - 1, 1).squeeze_dim::<2>(1);
     assert!(max_rel_diff(last, z_step) < dtype_tol(TOL), "the absent chunks hold the last real chunk");
+}
+
+/// The cosine distance of hand-set `q`, `k` rows is `(1 − cos)/2`: equal,
+/// orthogonal and opposite vectors, two angles between, and a zero `q` (which
+/// the `ε` clamp normalizes to zero, so `cos = 0`).
+#[test]
+fn cos_distance_is_half_of_one_minus_the_cosine() {
+    let device = test_device();
+    let q_bsd = Tensor::<3>::from_floats(
+        [[[1.0, 0.0], [1.0, 0.0], [3.0, 4.0]], [[1.0, 1.0], [0.0, 0.0], [1.0, 2.0]]],
+        &device,
+    );
+    let k_bsd = Tensor::<3>::from_floats(
+        [[[2.0, 0.0], [0.0, 2.0], [-3.0, -4.0]], [[1.0, 0.0], [0.0, 3.0], [2.0, 1.0]]],
+        &device,
+    );
+    let cos_bs = [[1.0, 0.0, -1.0], [std::f32::consts::FRAC_1_SQRT_2, 0.0, 0.8]];
+    let want_bs = Tensor::<2>::from_floats(cos_bs.map(|row| row.map(|cos| (1.0 - cos) / 2.0)), &device);
+    let got_bs = routing::cos_distance(q_bsd, k_bsd);
+    assert_eq!(got_bs.dims(), [2, 3]);
+    assert!(max_abs_diff(got_bs, want_bs) < dtype_tol(1e-5));
 }
 
 /// The plan of a hand-made mask. The test checks the kept positions (packed

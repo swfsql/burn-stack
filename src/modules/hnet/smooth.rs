@@ -37,6 +37,7 @@
 use crate::modules::segsum;
 use crate::utils::{downcast, upcast};
 use burn::prelude::*;
+use burn::tensor::einsum;
 
 /// The lower clamp of `P` (the reference value).
 pub const P_MIN: f64 = 1e-4;
@@ -91,7 +92,7 @@ pub fn smooth(
 
     // 1. The outputs of each scan block from a zero start.
     let decay_bnll = segsum::<3, 4>(la_bnl.clone()).exp();
-    let intra_bnld = decay_bnll.matmul(w_bnld);
+    let intra_bnld = einsum!("bnij,bnjd->bnid", decay_bnll, w_bnld);
 
     // The decay from the start of a scan block through chunk i of it.
     let cum_bnl = la_bnl.cumsum(2);
@@ -113,12 +114,12 @@ pub fn smooth(
             ],
             1,
         );
-        segsum::<2, 3>(u_bn).exp().matmul(h_bnd)
+        einsum!("bij,bjd->bid", segsum::<2, 3>(u_bn).exp(), h_bnd)
     };
 
     // 3. Each chunk adds the entering state, decayed through the chunks
     //    before it (its own chunk included).
-    let out_bnld = intra_bnld + cum_bnl.exp().unsqueeze_dim::<4>(3) * enter_bnd.unsqueeze_dim(2);
+    let out_bnld = intra_bnld + einsum!("bnl,bnd->bnld", cum_bnl.exp(), enter_bnd);
     let out_bkd = out_bnld.reshape([batch, n * l, d]);
     let out_bkd = if pad == 0 { out_bkd } else { out_bkd.narrow(1, 0, k) };
     downcast(out_bkd, dtype)

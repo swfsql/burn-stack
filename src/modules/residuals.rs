@@ -90,6 +90,7 @@ use crate::modules::bidi::NoOp;
 use crate::modules::{MultiGate, MultiGateResidualConfig, lift};
 use burn::config::Config;
 use burn::prelude::*;
+use burn::tensor::einsum;
 
 /// How a [`Layers`](crate::modules::Layers) stack threads residuals between
 /// layers: the plain additive skip, or Multi-Gate Residuals. Each variant
@@ -441,7 +442,8 @@ impl Residuals {
     /// Under MGR, stream `i` of the `k₀` streams that entered the span gets
     /// `gᵢ · carryᵢ`, and the token gets `Σᵢ αᵢ · gᵢ · carryᵢ` (see the module
     /// header). The gains `gᵢ` and the weights `αᵢ` are constants. A stream
-    /// that the span appended gets nothing.
+    /// that the span appended gets nothing. The subscripts: `n` is the stream
+    /// axis (the `k₀` streams), and `u` is the unit axis of `α`.
     pub(crate) fn close_span<const R: usize, const S: usize>(
         &self,
         value: ResidualStreams<R, S>,
@@ -458,23 +460,24 @@ impl Residuals {
                 // The accumulation phase appends after the streams that it
                 // finds. So the first `k₀` streams entered the span.
                 let k0 = carry.dims()[axis];
-                let carried = carry * lift(gain.narrow(axis, 0, k0), device);
+                let carried_nd = carry * lift(gain.narrow(axis, 0, k0), device);
                 // No untracked span holds a suppressed skip, so each span pools.
                 let alpha = alpha.expect("an untracked span under MGR has the aggregator weights of its last pool");
-                let token_carry = (carried.clone() * lift(alpha.narrow(axis, 0, k0), device)).sum_dim(axis);
+                let alpha_nu = lift(alpha.narrow(axis, 0, k0), device);
+                let token_carry_d: Tensor<R> = einsum!("...nu,...nd->...d", alpha_nu, &carried_nd);
                 let streams = streams.map(|streams| {
                     let streams = lift(streams, device);
                     let k = streams.dims()[axis];
                     let carried = match k - k0 {
-                        0 => carried,
+                        0 => carried_nd,
                         appended => {
                             let zeros = Tensor::zeros(resized(&streams, axis, appended), device);
-                            Tensor::cat(vec![carried, zeros], axis)
+                            Tensor::cat(vec![carried_nd, zeros], axis)
                         }
                     };
                     streams + carried
                 });
-                let token = token + token_carry.squeeze_dim::<R>(axis);
+                let token = token + token_carry_d;
                 ResidualStreams { token, streams, alpha: None, span_gain: None }
             }
         }

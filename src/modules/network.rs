@@ -9,6 +9,7 @@ use crate::utils::{ClassCursor, ClassCursors, Packed, Padding};
 use burn::module::Param;
 use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig};
 use burn::prelude::*;
+use burn::tensor::einsum;
 
 // ===========================================================================
 // LatentNetwork<M>
@@ -464,20 +465,19 @@ pub(crate) fn embed_pairs(
 /// 1]`: the vocab logits, then the flag logit. `lm_head = None` ties the
 /// head to the transposed embedding. The output map of every vocab network of
 /// this crate.
+///
+/// The subscript `v` is the padded vocabulary (`padded_vocab`).
 pub(crate) fn apply_vocab_heads(
     embedding: &Embedding,
     lm_head: Option<&Linear>,
     flag_head: &Linear,
-    x: Tensor<3>,
+    x_bsd: Tensor<3>,
 ) -> Tensor<3> {
-    let flag = flag_head.forward(x.clone());
+    let flag = flag_head.forward(x_bsd.clone());
     let logits = match lm_head {
-        Some(lm_head) => lm_head.forward(x),
-        None => {
-            // Weight tying: reuse embedding.weight^T ([d_model, padded_vocab]).
-            let weight = embedding.weight.clone().map(|w| w.transpose());
-            Linear { weight, bias: None }.forward(x)
-        }
+        Some(lm_head) => lm_head.forward(x_bsd),
+        // Weight tying: the embedding weight `[padded_vocab, d_model]` is the head.
+        None => einsum!("bsd,vd->bsv", x_bsd, embedding.weight.val()),
     };
     Tensor::cat(vec![logits, flag], 2)
 }

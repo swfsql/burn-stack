@@ -39,6 +39,7 @@ use burn::module::Param;
 use burn::nn::{Linear, LinearConfig};
 use burn::prelude::*;
 use burn::tensor::activation::sigmoid;
+use burn::tensor::einsum;
 
 /// Paired routing mode of an H-Net stage (ADR-0014).
 ///
@@ -563,14 +564,13 @@ impl Router {
 /// The clamp is on `‖v‖²`, before the square root. A zero vector (the cached
 /// vector of a new row) then gets a finite derivative. The derivative of `√0`
 /// is infinite, and `0·∞` would put a NaN into the gradient.
-fn cos_distance(q_bsd: Tensor<3>, k_bsd: Tensor<3>) -> Tensor<2> {
+pub(super) fn cos_distance(q_bsd: Tensor<3>, k_bsd: Tensor<3>) -> Tensor<2> {
     let (q_bsd, dtype) = upcast(q_bsd);
     let (k_bsd, _) = upcast(k_bsd);
     let eps = div_eps(q_bsd.dtype());
     let norm = |v: Tensor<3>| v.clone() / v.square().sum_dim(2).clamp_min(eps * eps).sqrt();
-    let cos_bs1 = (norm(q_bsd) * norm(k_bsd)).sum_dim(2);
-    let [batch, sequence, 1] = cos_bs1.dims() else { unreachable!() };
-    let p_bs = ((cos_bs1.neg() + 1.0) * 0.5).clamp(0.0, 1.0).reshape([batch, sequence]);
+    let cos_bs = einsum!("bsd,bsd->bs", norm(q_bsd), norm(k_bsd));
+    let p_bs = ((cos_bs.neg() + 1.0) * 0.5).clamp(0.0, 1.0);
     downcast(p_bs, dtype)
 }
 
@@ -679,7 +679,7 @@ impl Routing {
                 let real_bs = pad_bs.clone().bool_not().float();
                 let n = real_bs.clone().sum().clamp_min(1.0);
                 let f = kept_bs.sum() / n.clone();
-                let g = (self.prob_bs.clone() * real_bs).sum() / n;
+                let g = einsum!("bs,bs->", self.prob_bs.clone(), real_bs) / n;
                 (f, g)
             }
         }

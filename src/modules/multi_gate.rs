@@ -103,6 +103,7 @@ use burn::module::Param;
 use burn::nn::Initializer;
 use burn::prelude::*;
 use burn::tensor::activation::{sigmoid, softmax};
+use burn::tensor::einsum;
 
 /// The Multi-Gate Residual parameters of one layer: the β-gate query `w⁽ᵝ⁾` +
 /// bias `b⁽ᵝ⁾`, and the aggregator (AttnPool) query `w⁽ᵅ⁾`.
@@ -200,18 +201,22 @@ impl MultiGateResidual {
         self.pool(streams).0
     }
 
-    /// [`Self::attn_pool`], and the aggregator weights `αᵢ` of the pool,
-    /// `[…, k, 1]`.
-    fn pool<const R: usize>(&self, streams: Tensor<R>) -> (Tensor<R>, Tensor<R>) {
+    /// [`Self::attn_pool`] (`[…, 1, d_model]`), and the aggregator weights `αᵢ`
+    /// of the pool, `[…, k, 1]`.
+    ///
+    /// The subscripts: `n` is the stream axis (size `k`), and `u` is the unit
+    /// axis.
+    fn pool<const R: usize>(&self, streams_nd: Tensor<R>) -> (Tensor<R>, Tensor<R>) {
         let (stream_axis, feat_axis) = (R - 2, R - 1);
         assert_eq!(
-            streams.dims()[feat_axis],
+            streams_nd.dims()[feat_axis],
             self.d_model,
             "stream width must equal d_model"
         );
-        let w_alpha = self.w_alpha.val().unsqueeze::<R>();
-        let alpha = softmax(self.normed_score(streams.clone(), w_alpha), stream_axis);
-        ((alpha.clone() * streams).sum_dim(stream_axis), alpha)
+        let w_alpha_ud = self.w_alpha.val().unsqueeze::<R>();
+        let alpha_nu = softmax(self.normed_score(streams_nd.clone(), w_alpha_ud), stream_axis);
+        let token_ud: Tensor<R> = einsum!("...nu,...nd->...ud", &alpha_nu, streams_nd);
+        (token_ud, alpha_nu)
     }
 
     /// Mix + pool over every position of a window.
