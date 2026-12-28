@@ -96,6 +96,13 @@ The words of this note follow `GLOSSARY.md`:
    stage for `mnist-ae`. Stage 4 adds a per-location temporal H-Net for a new
    video host. Non-local grouping (HiT, Cartesia) stays last, as ADR-0015
    says.
+9. **Native N-D mixers (section 2.7).** Mamba2D, Chimera and PPMA replace
+   the 1-D scan with a decay over the grid. One top-left Mamba2D scan or
+   Chimera DAG is causal in raster order and has a step that caches one row of
+   states. Neither fits the standard SSD scan, but both have a portable
+   row-scan form like `smooth`. Chimera's graph form can mix irregular groups,
+   and PPMA's learned edge decays are a candidate router signal. The stage
+   order does not change.
 
 ## Sources
 
@@ -129,9 +136,19 @@ New sources of this note. The keys of `research.md` keep their meaning.
 | `SPX` | https://arxiv.org/abs/2412.04680 | Superpixel tokenization for ViT (abstract only). |
 | `CHK4` | `.scratch/hnet-causal-router/scripts/check_2d_chunk_shapes.py` | Our check of chunk shapes on a square grid: DC-DiT nearest-kept plug-back, raster runs, Hilbert runs. Run it with `python3 -I` and the arguments `32 40 0`. |
 | `HTXT` | `.scratch/hnet-causal-router/scripts/html_text.py`, `arxiv_atom.py` | Throwaway text extractors for the saved arXiv pages and the arXiv API feed. |
+| `M2D` | https://arxiv.org/html/2412.16146v1 | Mamba2D: §3.2 (2D SSM, Eq. 14-15, wavefront scan, single causal scan), §3.3 (block, hybrid stages), §6. |
+| `M2DC` | https://github.com/cocoalex00/Mamba2D/tree/ebfaaec7e55f7e57b5754be331e63c2ce940531c | Mamba2D code (the "v2" release, newer than paper v1): `models/mamba2d.py` (block, scan directions), `models/kernels/wavefront_cuda.py` (parameters), `models/kernels/wf_cuda/wf_cuda.cu` (recurrence). Copies in `.../downloads/mamba2d-code/`. |
+| `CHIM` | https://arxiv.org/html/2510.12111v1 | Chimera: §3.1-3.3 (resolvent of an adjacency matrix, edge decays, row normalization), §4.1 (DAGs, Props. 4.1-4.4, Thm. 4.5), §4.2 (truncated Neumann series), §5.2 Tables 2-3, App. A.4, B.2. |
+| `CHIMC` | https://github.com/goombalab/chimera/tree/82f3e81916a0248295bb699e1b6fd80927f82eda | Chimera code: `imagenet_experiments/src/models/sequence/modules/chimera.py` (`DAGInverse`, `get_normalized_dag_mixer`, `forward`), `configs/model/vit/chimera_b_16.yaml`. Copies in `.../downloads/chimera-code/`. |
+| `PPMA` | https://arxiv.org/html/2506.15940v2 | Polyline Path Masked Attention: §4.1 (mask, Eqs. 3-5), §4.2 (Thms. 1-2, Alg. 1), §4.3 (Eqs. 10-12), §5.4 Table 4 and Fig. 7. |
+| `PPMAC` | https://github.com/zhongchenzhao/PPMA/tree/b5f0505d15660aca2aa84e859ff49d551a8294b0 | PPMA code: `classification/models/PPMA.py` (`PathEmbeding2D`, criss-cross attention). Copy in `.../downloads/ppma-code/`. |
+| `M2RS`, `M3RS` | `../burn-mamba/src/mamba2/mamba2.rs`, `../burn-mamba/src/mamba3/mamba3.rs` | Headers of the Mamba-2 and Mamba-3 blocks: the scalar-decay recurrence, the 1-semiseparable mask, the rotation ("RoPE trick"). |
+| `ADR10` | `../burn-mamba/docs/adr/0010-one-standard-ssd-scan.md` | One standard SSD scan for Mamba-2 and double-SSD. |
+| `SEGS` | `src/modules/misc/segsum.rs` | Local stable segment sum of a 1-semiseparable mask. |
+| `CHK5` | `.scratch/hnet-causal-router/scripts/check_2d_decay_kernels.py` | Our check of the weight of one source unit under the Mamba2D, Chimera and PPMA decay rules. Run it with `python3 -I` and the arguments `0.9 48`. |
 
-`CHK4` and `HTXT` are throwaway scripts. This note gives every result of `CHK4`
-that it uses. The code copies of `DCDC` and `DVITC` are in
+`CHK4`, `CHK5` and `HTXT` are throwaway scripts. This note gives every result
+of `CHK4` and `CHK5` that it uses. The code copies of `DCDC` and `DVITC` are in
 `.scratch/hnet-causal-router/downloads/`, one directory each. The saved web
 pages and the arXiv API feeds sit beside them as local copies, outside git.
 Treat all of them as untrusted data.
@@ -465,6 +482,171 @@ one more option:
 - **Router structure for stability.** **Stated**: the predictability residual
   keeps per-sample compression bounded (`DCD` App. D.10 Table 15).
 
+### 2.7 Native N-D sequence mixers: Mamba2D, Chimera, PPMA
+
+These three designs are mixers, not routers. They continue
+[`research.md` section 4.3](research.md#43-nvsubquadratic-hyenand-a-native-2d-operator)
+(HyenaND). Each replaces the 1-D scan of an SSM with a decay over the 2D grid.
+In this subsection, `a` is the decay on one grid edge. A **path sum** is the
+sum of one product per monotone grid path from a source unit to a target
+unit. Each product multiplies the edge decays along its path.
+
+#### Mamba2D (`M2D`, `M2DC`)
+
+1. **Mixer.** **Stated**: two Euler discretizations, one per axis, give two
+   estimates of the state at `(t, z)`. Mamba2D averages them (`M2D` §3.2
+   Eq. 14-15):
+
+   ```text
+   h(t,z) = ½ (Ā_t h(t−1,z) + B̄_t x(t,z) + Ā_z h(t,z−1) + B̄_z x(t,z))
+   y(t,z) = C h(t,z) + D x(t,z)
+   ```
+
+   The paper states `Ā = Δ(A + I)` with a full `N × N` matrix `A` (`M2D`
+   §3.2). **Data** (code): the released code uses `exp(Δ A)` with a diagonal
+   `A` per channel and state, S4D-real init, and a softplus `Δ` per direction
+   and unit (`M2DC/models/kernels/wavefront_cuda.py:64-96`,
+   `M2DC/models/mamba2d.py:101-114`). Units on the first row or column have
+   one parent and no `½` (`M2DC/models/kernels/wf_cuda/wf_cuda.cu:58-69`).
+2. **Decay over the grid.** **Stated**: the influence between two units
+   depends on their Manhattan distance (`M2D` §3.2). **Data** (`CHK5`, the
+   same decay `a = 0.9` on every edge): the weight is the path sum times
+   `2^{−m−n}`. At Manhattan distance 16, the diagonal target `(8, 8)` gets
+   `C(16, 8) = 12,870` times the weight of the axis target `(16, 0)`
+   (0.036 against `2.8·10⁻⁶`). **Inference**: the kernel is a cone along the
+   diagonal of the scan, not a Manhattan ball. Along an axis it decays as
+   `(a/2)^m`.
+3. **Parallel form.** **Stated**: no associative scan exists for the 2D
+   recurrence. A custom CUDA kernel computes one anti-diagonal at a time, the
+   "wavefront", in `H + W − 1` sequential steps (`M2D` §3.2).
+4. **Causality and step.** **Stated**: the paper uses a single causal 2D scan
+   from the top-left corner and no reverse scan (`M2D` §3.2). **Data**
+   (code): a block can scan from the bottom-right corner by flipping its
+   input, or average both scans (`M2DC/models/mamba2d.py:46-54, 157-203`).
+   The released T config alternates the direction per block
+   (`inter_flip: true`, `M2DC/configs/M2D-T-ImageNet.yaml:100`).
+   - **Inference**: one top-left scan reads only the unit above and the unit
+     to the left, which are both earlier in raster order. So it has a raster
+     step. The step cache holds the states of the last row, `[W, E, N]` per
+     row of the batch, plus a column counter. An alternating stack is not
+     causal.
+
+#### Chimera (`CHIM`, `CHIMC`)
+
+1. **Mixer.** **Stated**: an SSM is `y = (L ⊙ C B̄ᵀ) V`, where
+   `L = (I − A)^{-1}` is the resolvent of the adjacency matrix `A` of a
+   directed line graph (`CHIM` §3.2 Prop. 3.3). Chimera puts the adjacency
+   matrix of any graph in place of that line graph, with edge decays
+   `A_ij = exp(−(Δ_i + Δ_j + Δ'_ij)/3)` and a row normalization for general
+   graphs (`CHIM` §3.3).
+2. **DAG form and decay.** **Stated**: on a DAG, `A` is nilpotent, so `L` is
+   a finite path sum. The normalized recurrence is
+   `h_i = |p(i)|^{−½} Σ_{j ∈ p(i)} (A_ij h_j − ln(A_ij) B_i v_i)`
+   (`CHIM` §4.1 Props. 4.1-4.3). A grid splits into four directed grid DAGs,
+   one per corner (`CHIM` §4.1, Fig. 3).
+   - **Data** (code): the image layer builds one dense `L × L` adjacency per
+     head and per DAG. The edge weight is `exp(−Δ)` of the target unit, with
+     one `Δ` per unit for each of the two directions. Each row is divided by
+     `√(incoming edges)` (`CHIMC/chimera.py:261-342, 392`). The layer sums
+     the four DAGs and divides by `√4` (`CHIMC/chimera.py:428-467`,
+     `chimera_b_16.yaml`: `include_headnodes: "1111"`). The decay is one
+     scalar per head, as in Mamba-2.
+   - **Data** (`CHK5`): with `1/√2` at each merge, the diagonal weight is
+     `C(2k, k)(a/√2)^{2k}`. At `a = 0.9` it reaches 9.3 at `(8, 8)`.
+     **Inference**: for a uniform decay above `1/√2`, the weight of one source
+     grows along the diagonal. Prop. 4.3 bounds the output variance only for
+     i.i.d. Gaussian inputs (`CHIM` §4.1).
+3. **Parallel form.** **Stated**: on a DAG, `(I − A)^{-1} = (I + A)(I + A²)
+   (I + A⁴)⋯` needs `O(log dia)` matmuls. The backward needs `O(1)`
+   matmuls (`CHIM` Thm. 4.5, App. A.4). A general graph truncates the
+   Neumann series at the diameter (`CHIM` §4.2).
+   - **Data** (code): `DAGInverse` runs the products with a cached inverse for
+     the backward, at `n = H + W` (`CHIMC/chimera.py:12-39, 431-432`).
+4. **Causality and step.** **Stated**: on a directed line graph, Chimera is
+   Mamba-2 (`CHIM` Prop. 3.3, §4.1.2). A DAG has a recurrent form in
+   topological order (`CHIM` Props. 4.2, 4.4).
+   - **Inference**: one top-left DAG is causal in raster order and has the
+     same row-of-states step as Mamba2D. The four-DAG image layer is not
+     causal.
+5. **Results.** **Stated**: Chimera-ViT-B reaches 81.4 % top-1 against 78.8 %
+   for ViT-B. At 22M parameters, the 2D DAG reaches 77.8 % against 76.5 % for
+   a forward and reverse 1-D scan (`CHIM` §5.2 Tables 2-3).
+
+#### PPMA (`PPMA`, `PPMAC`)
+
+1. **Mixer.** **Stated**: each unit has a horizontal decay `α_ij` and a
+   vertical decay `β_ij`, from MLPs. The mask entry from `(k, l)` to `(i, j)`
+   sums two products of decays. One follows the L-shaped path that goes
+   vertical then horizontal. The other goes horizontal then vertical (`PPMA`
+   §4.1 Eqs. 3-5).
+   - **Data** (`CHK5`): the weight is `2a^{m+n}` off the axes, so the
+     diagonal-to-axis ratio is 2 at every distance. PPMA is the only one of
+     the three with a Manhattan kernel.
+2. **Parallel form.** **Stated**: the mask factors into one 1-semiseparable
+   matrix per column and one per row. So `Lx` is a column scan followed by a
+   row scan (`PPMA` §4.2 Thms. 1-2, Alg. 1). PPMA multiplies the mask into
+   softmax attention, full or criss-cross (`PPMA` §4.3 Eqs. 10-12).
+3. **Code.** **Data**: the code builds each row and column mask as a
+   symmetric segment sum of `Δ·A` from a cumulative sum. It adds the log mask
+   to the attention logits before the softmax (`PPMAC/PPMA.py:143-200,
+   281-287`). Eq. 10 writes a Hadamard product after the softmax.
+   **Inference**: the two forms differ, because the code normalizes the rows
+   after the mask.
+4. **Causality and step.** **Data** (code): both triangles are filled, so the
+   mask is symmetric (`PPMAC/PPMA.py:143-157`). **Inference**: PPMA has no
+   causal axis and no step. A raster-causal mask is not separable into one
+   column scan and one row scan, because a unit can read any column of an
+   earlier row.
+5. **Results.** **Stated**: in PPMA-T, the 2D polyline mask gives 82.60 %
+   top-1 against 82.44 % for a Hilbert scan mask and 82.28 % with no mask.
+   Shared decays (`α = β`) give 82.37 % (`PPMA` §5.4 Table 4). The learned
+   `α` and `β` follow semantic continuity along each direction (`PPMA` §5.4,
+   Fig. 7).
+
+#### Relation to Mamba-2 and Mamba-3 SSD in burn-mamba
+
+| Mixer | Decay | Same as the SSD scan of `ADR10`? | Portable form (ADR-0001) |
+|---|---|---|---|
+| Mamba2D | Per channel and state (code), path sum with `½` | No. The SSD scan has one scalar decay per head and a rank-1 input `B xᵀ` (`M2RS:13-45`). A 2D state receives a full state from the row above. | `H` sequential row scans. Each row is a 1-D recurrence `h_j = ½ a_L h_{j−1} + u_j` with `u_j = ½ a_T h(i−1, j) + B̄ x`. A per-element decay needs the Mamba-1 form of the scan. |
+| Chimera DAG | Scalar per head, path sum with `1/√k` | No, for the same reason. On a line graph it is Mamba-2. | Dense `L × L` adjacency and `log₂(H + W)` matmuls, with a custom backward from the cached inverse (allowed by ADR-0001). Or the row scans above, with a scalar decay. |
+| PPMA | Scalar per head, product along two L-paths | Its row and column masks are 1-semiseparable, as `L` of SSD is (`M2RS:37-42`). | `segsum` per row and per column (`SEGS`), then matmuls inside softmax attention. No scan. |
+
+- **Inference**: with a scalar decay per head, the row recurrence is a
+  scalar-decay scan over a state vector of `N · P` entries per head. This is
+  the form of `smooth` in `src/modules/hnet/` (`HNSM:1-60`): a chunked EMA
+  through `segsum` matmuls. So a portable Chimera or scalar-decay Mamba2D
+  needs a new caller of that scan form, not a new kernel. The standard SSD
+  scan of `ADR10` does not take a full-state input per position.
+- **Inference**: the rotation of Mamba-3 telescopes because one path links
+  two positions (`M3RS:76-87`). On a grid, many paths link two units. The
+  cumulative rotation is then path-dependent unless the per-edge angles form
+  a gradient field, for example `θ(i, j) = θ_row(i) + θ_col(j)`. So the
+  "RoPE trick" does not carry over to Mamba2D or Chimera as it is.
+
+#### Roles in a 2D H-Net
+
+| Mixer | (a) Outer encoder or decoder on the grid | (b) Inner stack over chunks or groups | (c) Router signal |
+|---|---|---|---|
+| Mamba2D | Yes. One top-left scan is a causal raster encoder for `mnist-class` (Design B). Two scans serve `mnist-ae`. | No. The recurrence needs grid neighbors. | `Δ_T` and `Δ_L` per unit are the retention gates toward the unit above and to the left. |
+| Chimera | Yes. One DAG for a causal host, four for a bidirectional host. | Yes, in its general-graph form (below). | The edge decay `A_ij` is a learned affinity between neighbors. |
+| PPMA | Yes, for bidirectional hosts only (`mnist-ae`). | No. The mask needs grid rows and columns. | `−ln α_ij` and `−ln β_ij` are learned edge strengths, horizontal and vertical (`PPMA` Fig. 7). |
+
+- **Inference (Chimera over groups)**: a HiT or Cartesia style group has no
+  grid position, so an N-D FFT or a grid scan cannot mix groups. Chimera
+  needs only an adjacency matrix. A stage can build a `[batch, K, K]` graph
+  over its `K` groups, for example "two groups share a border" from the
+  plug-back map, or `k` nearest group centroids. Then the truncated Neumann
+  series (`CHIM` §4.2) or the exact inverse at small `K` mixes the groups.
+  - With edges only from earlier groups in creation order, the graph is a
+    DAG. So it fits the causal group map of section 3.2.
+  - At the group counts of Fig 15 (34 to 361), a dense `K × K` inverse is
+    small.
+- **Inference (router signal)**: in 1-D, the H-Net router is a separate
+  module from the encoder. A 2D router could read the encoder's own decays:
+  a low `α_ij` or `a_ij` means the encoder forgets across that edge. This
+  ties the router to the encoder parameters. DC-DiT's predictability residual
+  (`DCD` App. D.10) is the tested alternative.
+
 ## 3. What "causal" means on a grid
 
 ### 3.1 Four causal orders
@@ -795,14 +977,26 @@ earlier group) is not published. Keep it behind open question 14.
    grid router of Design B in raster order. Log DC-DiT's three stability
    statistics against the Cosine and MlpPredictor routers. This tests new
    question 18.
+   - **Stage 2b, optional, a new causal block.** Give the encoder 2D context
+     with one top-left Chimera DAG or Mamba2D scan in raster order (section
+     2.7). Build it from row scans in the form of `smooth`. Its step caches the
+     states of the last row. Compare it with a 1-D Mamba encoder under the
+     same router. This tests new questions 26 and 27.
 3. **Stage 3, `mnist-ae`, a new `Block`-only module.** Port DC-DiT's stage
    (Design C) at patch size 2. It reuses `chunk.rs`. Compare nearest-kept
-   plug-back with and without Gaussian smoothing, as `DCD` Table 3 does.
+   plug-back with and without Gaussian smoothing, as `DCD` Table 3 does. A
+   four-DAG Chimera layer (dense at 196 units) or a PPMA mask is a candidate
+   bidirectional encoder and decoder on the grid.
 4. **Stage 4, a new video host.** Build Design D with the `TRM` rule as the
    router, then a learned router. This stage needs the frame-major pack and a
    block-causal inner stack, so it needs its own ticket and ADR.
 5. **Stage 5, deferred.** Non-local grouping (HiT, Cartesia) waits on open
-   question 14 and ADR-0015.
+   question 14 and ADR-0015. A Chimera graph mixer over the groups (section
+   2.7) is the candidate inner stack. It is the only mixer of this note that
+   mixes irregular groups with a decay structure. This tests new question 28.
+
+The order of the stages does not change. Section 2.7 adds Stage 2b and
+candidates for Stages 3 and 5.
 
 ## Open questions
 
@@ -858,3 +1052,19 @@ New questions:
 25. With nested causal axes (frames, then a raster inside each frame), should
     a stage force a chunk end at each slice end? `force_last` forces only the
     last real position of a call (`HNMOD:22-26`).
+26. Does a causal quarter-plane encoder (one top-left Mamba2D scan or Chimera
+    DAG) help a raster router on `mnist-class` against a 1-D Mamba encoder?
+    Its kernel favors the scan diagonal by `C(2k, k)` against the axes
+    (`CHK5`). Does that bias the chunk ends?
+27. Can the encoder's own edge decays (PPMA `α`, `β`, Mamba2D `Δ_T`, `Δ_L`,
+    Chimera `A_ij`) serve as the router signal? Is a router that shares them
+    more stable or less stable than a separate router?
+28. For a Chimera mixer over groups, which adjacency works: shared borders
+    from the plug-back map, nearest centroids, or a learned affinity? Does a
+    DAG in group creation order give a causal inner stack?
+29. Chimera's `1/√k` merge lets the weight of one source grow along the
+    diagonal when the decay is above `1/√2` (`CHK5`). Does a port need a
+    bound on the decay, or does training keep `Δ` large enough?
+30. Mamba2D's paper (v1) states an Euler form with a full `N × N` matrix `A`.
+    The released code (v2) uses `exp(Δ A)` with a diagonal `A`. Which form
+    gave the results of the paper?
