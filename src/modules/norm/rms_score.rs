@@ -34,22 +34,24 @@ pub fn rms_denom<const D: usize>(x: Tensor<D>) -> Tensor<D> {
 }
 
 /// The RMSNorm-then-dot score `scale · Σ_feat(x · w) / rms(x)`, shape
-/// `[‥, n, 1]`.
+/// `[‥, 1]`.
 ///
-/// `x_nd` is `[‥, n, d]`: `n` items (the streams of an MGR pool) of width `d`.
-/// The query `w_ud` is `[‥, 1, d]`. Its axis `u` must have size 1, and its
-/// leading axes broadcast against those of `x_nd`. `scale` is the `1/√width`
-/// temperature of the query. An f16 or bf16 input computes in f32, the dot
-/// product included.
-pub fn normed_score<const D: usize>(x_nd: Tensor<D>, w_ud: Tensor<D>, scale: f64) -> Tensor<D> {
-    assert_eq!(w_ud.dims()[D - 2], 1, "the query of a normed score has a unit item axis");
-    let (x_nd, half) = upcast(x_nd);
-    let w_ud = match half {
-        Some(_) => w_ud.cast(FloatDType::F32),
-        None => w_ud,
+/// `x` is `[‥, d]`, with `D ≥ 1`. `w` has the same rank, and is full width on
+/// the feature axis `d` (`D-1`). On each other axis, `w` has the size of `x`
+/// or size 1, which broadcasts. `scale` is the `1/√width` temperature of the
+/// query. An f16 or bf16 input computes in f32, the dot product included.
+///
+/// The subscript `u` is the unit axis of the result. It comes from `scale`
+/// as a `[1]` tensor.
+pub fn normed_score<const D: usize>(x: Tensor<D>, w: Tensor<D>, scale: f64) -> Tensor<D> {
+    let (x, half) = upcast(x);
+    let w = match half {
+        Some(_) => w.cast(FloatDType::F32),
+        None => w,
     };
-    let dot_nu: Tensor<D> = einsum!("...nd,...ud->...nu", x_nd.clone(), w_ud);
-    downcast(dot_nu * scale / rms(x_nd), half)
+    let scale_u = Tensor::<1>::full([1], scale, (&x.device(), x.dtype()));
+    let dot_u: Tensor<D> = einsum!("...d,...d,u->...u", x.clone(), w, scale_u);
+    downcast(dot_u / rms(x), half)
 }
 
 /// `1/√width`: the temperature that keeps a `width`-wide dot product `O(1)`.

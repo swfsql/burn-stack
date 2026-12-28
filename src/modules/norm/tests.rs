@@ -11,6 +11,8 @@
 //! The reference computes the formula in f64. A row that the clamp holds at
 //! `ε` gives no gradient to `mean(x²)`.
 //!
+//! One more test checks the broadcast shapes of [`normed_score`].
+//!
 //! [`RmsNorm`]: super::rms_norm::RmsNorm
 //! [`RmsNormGated`]: super::rms_norm_gated::RmsNormGated
 
@@ -18,7 +20,7 @@ use super::rms_norm::RmsNormConfig;
 use super::rms_norm_gated::RmsNormGatedConfig;
 use crate::modules::{normed_score, rms_denom, score_scale};
 use crate::utils::div_eps;
-use crate::utils::test_helpers::test_device;
+use crate::utils::test_helpers::{dtype_tol, max_rel_diff, test_device};
 use burn::module::Param;
 use burn::prelude::*;
 use burn::tensor::{DType, Distribution, FloatDType, einsum};
@@ -375,4 +377,25 @@ fn rms_denom_is_the_formula_at_each_scale() {
         }
     }
     failures.assert_none();
+}
+
+/// [`normed_score`] broadcasts `w` on each axis but the feature axis, for
+/// each rank `D ≥ 1`. Its shape and values are those of
+/// `(x · w).sum_dim(D-1) · scale / rms(x)`.
+#[test]
+fn normed_score_broadcasts_the_query_on_each_other_axis() {
+    fn check<const D: usize>(x: Tensor<D>, w: Tensor<D>, tag: &str) {
+        let c = score_scale(x.dims()[D - 1]);
+        let want = (x.clone() * w.clone()).sum_dim(D - 1) * c / super::rms(x.clone());
+        let got = normed_score(x, w, c);
+        assert_eq!(got.dims(), want.dims(), "{tag}: shape");
+        assert!(max_rel_diff(got, want) < dtype_tol(1e-5), "{tag}: values");
+    }
+    let device = test_device();
+    let randn = |dims: &[usize]| Tensor::<1>::random([dims.iter().product::<usize>()], Distribution::Normal(0.0, 1.0), &device);
+    let x = randn(&[2, 3, 8]).reshape([2, 3, 8]);
+    check(x.clone(), randn(&[8]).reshape([1, 1, 8]), "w with unit batch axes");
+    check(x.clone(), randn(&[3, 8]).reshape([1, 3, 8]), "w with a unit leading axis");
+    check(x, randn(&[2, 3, 8]).reshape([2, 3, 8]), "w per item, the shape of x");
+    check(randn(&[8]), randn(&[8]), "D = 1");
 }
