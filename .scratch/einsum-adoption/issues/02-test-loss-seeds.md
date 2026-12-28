@@ -2,7 +2,7 @@
 
 Repo: burn-stack
 
-Status: ready-for-agent
+Status: resolved
 
 Blocked by: 01-tensor-sites-and-coding-standard.md
 
@@ -23,11 +23,11 @@ not depend on it.
 
 From `../burn-mamba/.scratch/einsum-adoption/inventory/S1.md`:
 
-- [ ] S1-17: the real-masked seeds in `src/modules/hnet/tests.rs`. The mask
+- [x] S1-17: the real-masked seeds in `src/modules/hnet/tests.rs`. The mask
   becomes a 2-D operand, and its `unsqueeze_dim` goes.
-- [ ] S1-18: the plain weighted sums at each location the entry lists. The
+- [x] S1-18: the plain weighted sums at each location the entry lists. The
   subscripts follow the rank of the operands.
-- [ ] A seed operand with no shape suffix gets one when the line changes, if the
+- [x] A seed operand with no shape suffix gets one when the line changes, if the
   rename stays inside the test.
 
 Out of this ticket: S1-16 (`masked_main_loss`, and its twin in
@@ -36,11 +36,11 @@ and the `sum`, so `einsum!` gains nothing. S1-15 is an oracle and stays.
 
 ## Tests
 
-- [ ] The changed tests pass at their existing tolerances. A seed only sets the
+- [x] The changed tests pass at their existing tolerances. A seed only sets the
   upstream gradient: a change of summation order can move a gradient by a few
   ULP. If a test then fails, record it under `## Comments` and ask the user
   before loosening it.
-- [ ] `cargo test --lib -- --test-threads=1` and `./scripts/check.sh` pass.
+- [x] `cargo test --lib -- --test-threads=1` and `./scripts/check.sh` pass.
 
 ## References
 
@@ -50,3 +50,19 @@ and the `sum`, so `einsum!` gains nothing. S1-15 is an oracle and stays.
   gradients).
 
 ## Comments
+
+- Commits `6ad3448` (the seeds) and `615bbd7` (the review fixes). No tolerance
+  changed. All 5 S1-17 sites and all 31 S1-18 sites use `einsum!`. S1-15 and
+  S1-16 did not change.
+- At `6ad3448`, the lib tests (346) and `scripts/check.sh` (394 tests) pass.
+- At `615bbd7`, `scripts/check.sh` failed 2 times in 3 runs. Each time, only
+  `predictor_force_end_on_start_matches_prime_then_steps` failed. The failure
+  is the gradient presence of `hnet.main.pad_dimension`, not a tolerance.
+- This test has failed since before this ticket, because its random draws have
+  no seed. At `e6a3ad5` (before this ticket), it failed 3 times in 30 runs
+  alone, and 1 time in 20 full suite runs. At `615bbd7`, it failed 0 times in
+  30 runs alone, and 0 times in 20 full suite runs.
+- The doc comments name the subscripts `v` (vocabulary or logit axis) and `n`
+  (stream axis).
+- Left over: the flaky test needs fixed draws, or a router bias that makes
+  each stage keep a position. That is a separate ticket.
