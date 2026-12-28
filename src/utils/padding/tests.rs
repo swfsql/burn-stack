@@ -160,9 +160,9 @@ fn check_each_row_alone<M: Module>(
             let diff = max_rel_diff(c.state_bd.clone().narrow(0, b, 1), c_solo.state_bd.clone());
             assert!(diff < dtype_tol(TOL), "row {b} (length {len}): cache {l} differs by {diff}");
         }
-        let owned_sd = weight_sd.clone().select(0, idx);
-        loss_padded = loss_padded + einsum!("bsd,sd->", y_owned_bsd, &owned_sd);
-        loss_solo = loss_solo + einsum!("bsd,sd->", y_solo_bsd, owned_sd);
+        let weight_owned_sd = weight_sd.clone().select(0, idx);
+        loss_padded = loss_padded + einsum!("bsd,sd->", y_owned_bsd, &weight_owned_sd);
+        loss_solo = loss_solo + einsum!("bsd,sd->", y_solo_bsd, weight_owned_sd);
     }
     assert_grads_match(
         param_grads(module, &loss_padded.backward()),

@@ -232,6 +232,7 @@ impl LmExample for Fake {
     type Network = FakeNet;
     type Caches = Tensor<2>;
 
+    /// The subscript `v` is the logit axis, `[LOGITS]`.
     fn forward_window(
         &self,
         net: &FakeNet,
@@ -254,7 +255,6 @@ impl LmExample for Fake {
         assert_eq!(row_logits.dims(), [rows, LOGITS]);
         let logits = row_logits.clone().reshape([rows, 1, LOGITS]).expand([rows, seq_len, LOGITS]);
         let output = lm_output(logits, inputs, targets.clone(), &scored);
-        // The subscript `v` is the logit axis, `[LOGITS]`.
         let extra_loss = self.extra_loss.then(|| {
             let first_v = net.first.val();
             einsum!("v,v->", &first_v, &first_v) * EXTRA_LOSS_SCALE
@@ -287,11 +287,11 @@ impl LmExample for Fake {
         }
     }
 
+    /// The subscript `v` is the logit axis, `[LOGITS]`.
     fn extra_pass(&self, net: &FakeNet, device: &Device, positions: usize) -> Option<Tensor<1>> {
         self.calls.borrow_mut().push(Call::ExtraPass { positions });
         self.extra_pass.then(|| {
             // A batch of its own, `[LOGITS]`, on the device of the batches.
-            // The subscript `v` is the logit axis.
             let weight_v = Tensor::<1>::full([LOGITS], EXTRA_PASS_SCALE * positions as f64, device);
             let second_v = net.second.val();
             einsum!("v,v,v->", &second_v, &second_v, weight_v)

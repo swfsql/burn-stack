@@ -1197,8 +1197,8 @@ fn predictor_initial_prob_is_half_and_skips_when_empty() {
     assert!(gw_ratio.abs().max().into_scalar::<f32>() > 1e-6);
     assert!(gb_ratio.abs().max().into_scalar::<f32>() > 1e-6);
 
-    let (y_fwd_g_bsd, _, _) = net.forward(x.clone(), None, ((), ()), None);
-    let g_fwd = einsum!("bsd,bsd->", y_fwd_g_bsd, &w_loss_bsd).backward();
+    let (y_for_grad_bsd, _, _) = net.forward(x.clone(), None, ((), ()), None);
+    let g_fwd = einsum!("bsd,bsd->", y_for_grad_bsd, &w_loss_bsd).backward();
     for mode in [StepMode::Masked, StepMode::Gathered] {
         let (y_step_bsd, c_step, kept) = step_unrolled(&net, x.clone(), None, mode);
         assert!(bools(Tensor::cat(kept, 1)).iter().all(|b| !b), "{mode:?}: kept mask");
@@ -2583,23 +2583,23 @@ fn chunk_cap_single_stage_matches_prefix_outputs_and_gradients() {
 
             // Single-row capped run matches an uncapped run on `0..len` on outputs and gradients.
             let xb = x.clone().narrow(0, b, 1);
-            let wb_bsd = w_bsd.clone().narrow(0, b, 1);
-            let (yb_cap_bsd, _, rb_cap) = net.forward(xb.clone(), None, ((), ()), None);
+            let w_row_bsd = w_bsd.clone().narrow(0, b, 1);
+            let (y_row_cap_bsd, _, rb_cap) = net.forward(xb.clone(), None, ((), ()), None);
             let pb = rb_cap[0].pad_bs.clone().unwrap();
-            let real_b_bs = pb.bool_not().float();
+            let real_row_bs = pb.bool_not().float();
             let loss_cap =
-                einsum!("bsd,bsd,bs->", &yb_cap_bsd, &wb_bsd, real_b_bs) + rb_cap[0].ratio_loss(3.0).sum();
+                einsum!("bsd,bsd,bs->", &y_row_cap_bsd, &w_row_bsd, real_row_bs) + rb_cap[0].ratio_loss(3.0).sum();
             let g_cap = loss_cap.backward();
 
             let x_short = xb.narrow(1, 0, len);
-            let w_short_bsd = wb_bsd.narrow(1, 0, len);
-            let (yb_ref_bsd, _, rb_ref) =
+            let w_short_bsd = w_row_bsd.narrow(1, 0, len);
+            let (y_row_ref_bsd, _, rb_ref) =
                 net.forward_with_caps(x_short, None, ((), ()), None, &[None]);
-            let loss_ref = einsum!("bsd,bsd->", &yb_ref_bsd, w_short_bsd) + rb_ref[0].ratio_loss(3.0).sum();
+            let loss_ref = einsum!("bsd,bsd->", &y_row_ref_bsd, w_short_bsd) + rb_ref[0].ratio_loss(3.0).sum();
             let g_ref = loss_ref.backward();
 
             assert!(
-                max_rel_diff(yb_cap_bsd.narrow(1, 0, len), yb_ref_bsd) < dtype_tol(TOL),
+                max_rel_diff(y_row_cap_bsd.narrow(1, 0, len), y_row_ref_bsd) < dtype_tol(TOL),
                 "{tag} row {b}: prefix outputs must match shorter uncapped sequence",
             );
             assert_eq!(

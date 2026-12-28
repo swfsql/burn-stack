@@ -559,7 +559,7 @@ fn prime_head(head: &Tensor<3>) -> Tensor<2> {
     head.clone().narrow(1, 0, 1).squeeze_dim::<2>(1)
 }
 
-/// One run of `layers` in `call`, with the loss `Σ y · head`. In the forward
+/// One run of `layers` in `call`, with the loss `Σ y · head_bsd`. In the forward
 /// and in the step, `x` is the input. The prime reads only the shape of `x`.
 /// Returns the gradient of the input ([`flat_grad`]) and the gradients of the
 /// run.
@@ -581,8 +581,8 @@ fn run_call(layers: &Layers<RefBlock>, call: Call, x: &Tensor<3>, head_bsd: &Ten
             // One latent row for each row of the batch.
             let [batch, sequence, _] = x.dims();
             let mut class = ClassCursors::new(sequence);
-            let (y_bd, _) = layers.prime(batch, None, Some(&mut class));
-            let y_bd = y_bd.expect("a latent waits at the start");
+            let (y, _) = layers.prime(batch, None, Some(&mut class));
+            let y_bd = y.expect("a latent waits at the start");
             let grads = einsum!("bd,bd->", y_bd, prime_head(head_bsd)).backward();
             let emb = layers.class_latents_emb.as_ref().expect("the latent table").val();
             (flat_grad(&emb, &grads), grads)
