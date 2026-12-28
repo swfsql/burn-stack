@@ -48,8 +48,9 @@ pub mod schedule;
 /// LR schedules: cosine annealing with a warmup, constant, a linear ramp, and
 /// a chain of LR schedules.
 pub mod scheduler;
-/// The test device, dtype-aware tolerances and comparisons, and the
-/// gradient-comparison macros used across the test suites.
+/// The test device, dtype-aware tolerances and comparisons, a guard that
+/// fixes the random draws, and the gradient-comparison macros used across the
+/// test suites.
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod test_helpers;
 /// Untied parameters: a real layer holds them once for each of its

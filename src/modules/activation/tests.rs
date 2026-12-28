@@ -10,7 +10,7 @@ use crate::modules::{
     RouterKind, RoutingMode,
 };
 use crate::reference::RefBlockConfig;
-use crate::utils::test_helpers::{dtype_tol, max_abs_diff, test_device};
+use crate::utils::test_helpers::{FixedDraws, dtype_tol, max_abs_diff, test_device};
 use burn::config::{Config, config_to_json};
 use burn::module::{Module, Param};
 use burn::tensor::{Distribution, einsum};
@@ -224,11 +224,30 @@ fn rms_norm_gated_activation_bias_and_config() {
     assert_eq!(loaded.activation_bias, None);
 }
 
+/// `ΣW₂`: the sum of the output weights of an MLP router.
+///
+/// A bias that shifts each hidden unit by the same `c` moves the logit by
+/// `−c·ΣW₂`. The fixed bias shifts by a constant, and the adaptive bias by the
+/// channel mean of each position. So when `ΣW₂ ≈ 0`, neither bias changes the
+/// router probabilities. The fixed SiLU shift is `c ≈ 0.077` and `σ′ ≤ ¼`, so a
+/// change above `1e-4` needs `|ΣW₂| > 1e-4 / (0.077 · ¼) ≈ 0.005`.
+fn fc2_weight_sum(router: &Router) -> f32 {
+    let w2 = match router {
+        Router::MlpPredictor(r) => r.fc2.weight.val(),
+        Router::DeltaMlp(r) => r.fc2.weight.val(),
+        _ => panic!("the router is not an MLP router"),
+    };
+    w2.sum().into_scalar::<f32>()
+}
+
 /// H-Net MLP routers apply `activation_bias` identically in `probs` and
 /// `step_prob`, and `HNetStageShape` serializes `router_activation_bias`.
 #[test]
 fn hnet_mlp_routers_activation_bias_parity() {
     let device = test_device();
+    // With random draws, `ΣW₂` can be near 0 (`fc2_weight_sum`). With seed 0,
+    // `|ΣW₂| > 0.6` for each router.
+    let _draws = FixedDraws::new(&device, 0);
     let (batch, seq, d_model) = (2, 4, 16);
     let x = Tensor::<3>::random([batch, seq, d_model], Distribution::Normal(0.0, 1.0), &device);
 
@@ -240,6 +259,11 @@ fn hnet_mlp_routers_activation_bias_parity() {
         let record = base.clone().into_record();
         let cache = base.fresh_cache(batch, d_model, &device);
         let base_probs = base.probs(x.clone(), &cache, mode);
+        let w2_sum = fc2_weight_sum(&base);
+        assert!(
+            w2_sum.abs() > 0.005,
+            "{kind:?}: ΣW₂ = {w2_sum} is near 0, so no activation bias can change the probabilities"
+        );
 
         for bias in [ActivationBias::fixed_silu(), ActivationBias::Adaptive] {
             let router = Router::init(kind, d_model, &device)

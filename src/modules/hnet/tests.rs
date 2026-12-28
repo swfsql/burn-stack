@@ -12,7 +12,7 @@ use crate::modules::{
     cache_detach,
 };
 use crate::reference::{RefBlock, RefBlockConfig, RefCache};
-use crate::utils::test_helpers::{dtype_tol, max_abs_diff, max_rel_diff, test_device};
+use crate::utils::test_helpers::{FixedDraws, dtype_tol, max_abs_diff, max_rel_diff, test_device};
 use burn::module::{ModuleVisitor, Param};
 use burn::tensor::{Distribution, Gradients, einsum};
 
@@ -74,28 +74,6 @@ fn end_net(widths: &[usize], main: usize, device: &Device) -> Net {
 
 fn randn<const D: usize>(dims: [usize; D], device: &Device) -> Tensor<D> {
     Tensor::random(dims, Distribution::Normal(0.0, 1.0), device)
-}
-
-/// A guard that fixes the random draws of a test: it seeds the RNG of the
-/// device with `seed`. On drop, it seeds the RNG from entropy again, so the
-/// tests after it get new draws.
-///
-/// The RNG can be global to the process. Then the guard fixes the draws only
-/// when the tests run on one thread (`--test-threads=1`).
-struct FixedDraws(Device);
-
-impl FixedDraws {
-    fn new(device: &Device, seed: u64) -> Self {
-        device.seed(seed);
-        Self(device.clone())
-    }
-}
-
-impl Drop for FixedDraws {
-    fn drop(&mut self) {
-        use std::hash::{BuildHasher, RandomState};
-        self.0.seed(RandomState::new().hash_one(0u8));
-    }
 }
 
 /// Panic unless each stage keeps a position in at least one row.

@@ -83,6 +83,29 @@ pub fn max_rel_diff<const D: usize>(a: Tensor<D>, b: Tensor<D>) -> f32 {
     max_abs_diff(a, b) / scale
 }
 
+/// A guard that fixes the random draws of a test: it seeds the RNG of the
+/// device with `seed`. On drop, it seeds the RNG from entropy again, so the
+/// tests after it get new draws.
+///
+/// The RNG can be global to the process. Then the guard fixes the draws only
+/// when the tests run on one thread (`--test-threads=1`).
+pub struct FixedDraws(Device);
+
+impl FixedDraws {
+    /// Seed the RNG of `device` with `seed` until the guard drops.
+    pub fn new(device: &Device, seed: u64) -> Self {
+        device.seed(seed);
+        Self(device.clone())
+    }
+}
+
+impl Drop for FixedDraws {
+    fn drop(&mut self) {
+        use std::hash::{BuildHasher, RandomState};
+        self.0.seed(RandomState::new().hash_one(0u8));
+    }
+}
+
 /// The text of a panic payload that `std::panic::catch_unwind` returns.
 /// `None`: the payload has no text.
 pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> Option<String> {
