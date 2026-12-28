@@ -17,6 +17,7 @@ use crate::modules::hnet::{
 };
 use crate::modules::{Block, BlockConfig, LatentNetwork, Layer, NetworkShape};
 use crate::utils::UntiedParam;
+use crate::utils::test_helpers::FixedDraws;
 use burn::config::Config;
 
 /// The tolerance of the comparisons with [`RefBlock`]. Both run the same
@@ -382,6 +383,25 @@ fn activate_bidi_stages(stages: &mut [HNetStage<BidiBlock<RefBlock>>]) {
     }
 }
 
+/// Panic unless each stage keeps, in at least one row, a position with
+/// `pₖ < 1`.
+///
+/// `ScaleKeptSte` and `SmoothDownsampled` send the task gradient to the router
+/// only through `pₖ` of the kept positions. `force_last` sets `pₖ = 1` as a
+/// constant (no gradient), and a router `pₖ` that is exactly 1 has a zero
+/// slope. When a stage keeps no other position, its router gets a zero
+/// gradient, below the `dtype_tol(1e-6)` that the test asks for.
+fn assert_every_stage_keeps_a_router_decision(routing: &[Routing], tag: &str) {
+    for (s, r) in routing.iter().enumerate() {
+        let kept = bools(r.kept_bs.clone());
+        let p: Vec<f32> = r.prob_bs.clone().into_data().iter::<f32>().collect();
+        assert!(
+            kept.iter().zip(&p).any(|(&k, &p)| k && p < 1.0),
+            "{tag}: stage {s} keeps only positions with p = 1, so its router gets no task gradient"
+        );
+    }
+}
+
 /// A bidirectional 1-D H-Net (`BidiBlock<RefBlock>`) runs `forward` and
 /// `fresh_caches` in `Start` and `End` modes, with `Cosine` and `Predictor`
 /// routers. Explicit `fresh_caches` matches `None`. Right-padded rows match
@@ -607,6 +627,10 @@ fn an_hnet_runs_forward_main_with_a_block_without_a_step() {
 #[test]
 fn a_decoderless_hnet_runs_bidirectional_blocks_through_forward_main() {
     let device = test_device().autodiff();
+    // With random draws, stage 0 can keep only the `force_last` positions
+    // (`assert_every_stage_keeps_a_router_decision`). With seed 0, each stage
+    // keeps a router decision.
+    let _draws = FixedDraws::new(&device, 0);
     let lens = [9usize, 4, 0];
     let seq = lens[0];
     let pad_bs = Tensor::<1, Int>::arange(0..seq as i64, &device)
@@ -674,7 +698,8 @@ fn a_decoderless_hnet_runs_bidirectional_blocks_through_forward_main() {
         // Task loss alone differentiates every float parameter, with non-zero
         // gradients on every stage router and learnable `init_smooth`.
         let x_unpadded = randn3(2, 12, &device);
-        let (y_ad, pad_ad, _, _) = net.forward_main(x_unpadded, None, ((), ()), None);
+        let (y_ad, pad_ad, _, r_ad) = net.forward_main(x_unpadded, None, ((), ()), None);
+        assert_every_stage_keeps_a_router_decision(&r_ad, &format!("{grad:?}"));
         let [b, k, d] = y_ad.dims();
         let w = Tensor::random([b, k, d], Distribution::Normal(0.0, 1.0), &device);
         let prod = match pad_ad {
