@@ -19,8 +19,9 @@
 //!
 //! The executor runs the plan on the raw
 //! [`FloatTensor<B>`](burn::backend::BackendTypes::FloatTensorPrimitive) primitives with
-//! the `B::float_*` ops. It follows the `einsum!` executor of
-//! `burn-tensor` (`tensor/api/einsum/execution.rs`), step by step:
+//! the `B::float_*` ops. It follows the `einsum!` executor
+//! (`../burn/crates/burn-tensor/src/tensor/api/einsum/execution.rs`), step by
+//! step:
 //!
 //! 1. Check the operand count, the devices, the dtypes and the ranks.
 //! 2. Align each operand to the canonical layout of the plan. Extract each
@@ -138,7 +139,7 @@ impl PlanCell {
         let plan = self.plan();
         let context = Context {
             equation: self.equation,
-            shapes: operands.iter().map(|operand| dims::<B>(&operand.primitive)).collect(),
+            shapes: operands.iter().map(|operand| full_shape::<B>(&operand.primitive)).collect(),
         };
         F::new(execute::<B, D>(&context, plan, operands.into()))
     }
@@ -175,8 +176,9 @@ impl Context<'_> {
     }
 }
 
-/// The runtime shape of `tensor`.
-fn dims<B: Backend>(tensor: &FloatTensor<B>) -> Vec<usize> {
+/// The runtime shape of `tensor`, with all its axes. [`F::dims`] gives only
+/// the first `D` sizes.
+fn full_shape<B: Backend>(tensor: &FloatTensor<B>) -> Vec<usize> {
     tensor.shape().iter().copied().collect()
 }
 
@@ -240,7 +242,7 @@ fn prepare<B: Backend>(context: &Context, plan: &Plan, operands: Vec<Operand<B>>
             context.fail(format_args!("the scalar operand {index} must have shape [1]"));
         }
     }
-    let output_rank = if plan.ellipsis.is_some_and(|slot| slot < plan.output_dimensions) {
+    let output_rank = if plan.ellipsis.is_some_and(|start| start < plan.output_dimensions) {
         plan.output_dimensions - 1 + ellipsis_width
     } else {
         plan.output_dimensions
@@ -272,9 +274,11 @@ fn execute<B: Backend, const D: usize>(
         .into_iter()
         .zip(&plan.inputs)
         .enumerate()
-        .map(|(index, (operand, input))| align::<B>(context, operand, input, plan, width, index))
+        .map(|(operand_index, (operand, input))| {
+            align::<B>(context, operand, input, plan, width, operand_index)
+        })
         .collect();
-    let shapes: Vec<_> = aligned.iter().map(dims::<B>).collect();
+    let shapes: Vec<_> = aligned.iter().map(full_shape::<B>).collect();
     let last_use = validate_broadcast(context, &shapes, &plan.labels, width);
     let mut aligned = aligned.into_iter();
     let mut result = aligned.next().expect("the plan has at least one input");
@@ -285,7 +289,7 @@ fn execute<B: Backend, const D: usize>(
     let shape = if prepared.output_rank == 0 {
         vec![1]
     } else {
-        dims::<B>(&result)[..prepared.output_rank].to_vec()
+        full_shape::<B>(&result)[..prepared.output_rank].to_vec()
     };
     reshape::<B>(result, shape)
 }
@@ -309,20 +313,20 @@ fn align<B: Backend>(
     input: &InputPlan,
     plan: &Plan,
     width: usize,
-    index: usize,
+    operand_index: usize,
 ) -> FloatTensor<B> {
     let local_width = if input.has_ellipsis {
-        dims::<B>(&operand).len() - input.named_rank
+        full_shape::<B>(&operand).len() - input.named_rank
     } else {
         0
     };
     for diagonal in &input.diagonals {
         let first = diagonal_axis(diagonal.first, local_width);
         let second = diagonal_axis(diagonal.second, local_width);
-        let shape = dims::<B>(&operand);
+        let shape = full_shape::<B>(&operand);
         if shape[first] != shape[second] {
             context.fail(format_args!(
-                "operand {index}: the repeated label '{}' has sizes {} and {}",
+                "operand {operand_index}: the repeated label '{}' has sizes {} and {}",
                 diagonal.label, shape[first], shape[second]
             ));
         }
@@ -333,7 +337,7 @@ fn align<B: Backend>(
         );
     }
     let operand = permute::<B>(operand, &axes(&input.permutation, local_width));
-    let shape = alignment_shape(&dims::<B>(&operand), &input.axes, plan.ellipsis, width);
+    let shape = alignment_shape(&full_shape::<B>(&operand), &input.axes, plan.ellipsis, width);
     reshape::<B>(operand, shape)
 }
 
@@ -356,7 +360,7 @@ fn validate_broadcast(
                 continue;
             }
             if *size != 1 && *size != dimension {
-                // The ellipsis has one slot in the plan, but `width` aligned axes.
+                // The ellipsis has one position in the plan, but `width` aligned axes.
                 let ellipsis = labels.iter().position(Option::is_none);
                 let previous = last_use[axis];
                 if let Some(start) = ellipsis
@@ -368,11 +372,11 @@ fn validate_broadcast(
                         start + width - axis
                     ));
                 }
-                let slot = match ellipsis {
+                let position = match ellipsis {
                     Some(start) if axis >= start + width => axis + 1 - width,
                     _ => axis,
                 };
-                let label = labels[slot].expect("a broadcast mismatch has a named label");
+                let label = labels[position].expect("a broadcast mismatch has a named label");
                 context.fail(format_args!(
                     "the label '{label}' has size {size} in operand {previous} and size \
                      {dimension} in operand {index}"
@@ -387,7 +391,9 @@ fn validate_broadcast(
 
 /// Combine the accumulator `left` with the next operand `right`.
 ///
-/// A port of the private `contract` of `einsum!`.
+/// A port of the private `contract` of `einsum!`. Its early-contraction
+/// branch also holds the port of `contract_early`, which takes the
+/// `Tensor`-kind values of `einsum!`.
 fn contract<B: Backend>(
     left: FloatTensor<B>,
     right: FloatTensor<B>,
@@ -401,8 +407,8 @@ fn contract<B: Backend>(
     let deferred = axes(&plan.deferred_reduce, width);
     if !deferred.is_empty()
         && can_contract_early(
-            &dims::<B>(&left),
-            &dims::<B>(&right),
+            &full_shape::<B>(&left),
+            &full_shape::<B>(&right),
             &deferred,
             last_use,
             operand_index,
@@ -432,8 +438,8 @@ fn contract<B: Backend>(
     let left_axes = axes(&matrix.left, width);
     let right_axes = axes(&matrix.right, width);
     let contraction = axes(&matrix.contraction, width);
-    let left_shape = dims::<B>(&left);
-    let right_shape = dims::<B>(&right);
+    let left_shape = full_shape::<B>(&left);
+    let right_shape = full_shape::<B>(&right);
     if !can_matmul(&left_shape, &right_shape, &shared, &left_axes, &right_axes, &contraction) {
         return broadcast_contract::<B>(left, right, &contraction);
     }
@@ -463,8 +469,8 @@ fn broadcast_contract<B: Backend>(
     mut right: FloatTensor<B>,
     contraction: &[usize],
 ) -> FloatTensor<B> {
-    let left_shape = dims::<B>(&left);
-    let right_shape = dims::<B>(&right);
+    let left_shape = full_shape::<B>(&left);
+    let right_shape = full_shape::<B>(&right);
     let mut sum = Vec::new();
     for &axis in contraction {
         match (left_shape[axis] != 1, right_shape[axis] != 1) {
@@ -490,8 +496,8 @@ fn sumproduct_pair<B: Backend>(
     mut right: FloatTensor<B>,
     sum_axes: &[usize],
 ) -> FloatTensor<B> {
-    let left_shape = dims::<B>(&left);
-    let right_shape = dims::<B>(&right);
+    let left_shape = full_shape::<B>(&left);
+    let right_shape = full_shape::<B>(&right);
     if left_shape.contains(&0) || right_shape.contains(&0) {
         // Some backends cannot run an empty matmul. The product is empty too,
         // so `mul` and `sum` need no large intermediate.
@@ -522,8 +528,8 @@ fn sumproduct_pair<B: Backend>(
         core::mem::swap(&mut left, &mut right);
         core::mem::swap(&mut left_output, &mut right_output);
     }
-    let left_shape = dims::<B>(&left);
-    let right_shape = dims::<B>(&right);
+    let left_shape = full_shape::<B>(&left);
+    let right_shape = full_shape::<B>(&right);
     let batch = dimension_product(&left_shape, &shared);
     let rows = dimension_product(&left_shape, &left_output);
     let columns = dimension_product(&right_shape, &right_output);
@@ -572,7 +578,7 @@ fn select_diagonal<B: Backend>(
     permutation: &[usize],
     restore: &[usize],
 ) -> FloatTensor<B> {
-    let shape = dims::<B>(&tensor);
+    let shape = full_shape::<B>(&tensor);
     let size = shape[permutation[permutation.len() - 1]];
     let remaining = &permutation[..permutation.len() - 2];
     let mut flattened: Vec<_> = remaining.iter().map(|&axis| shape[axis]).collect();
@@ -612,7 +618,7 @@ fn permute<B: Backend>(tensor: FloatTensor<B>, axes: &[usize]) -> FloatTensor<B>
 
 /// `B::float_reshape`, or `tensor` itself if it has `shape` already.
 fn reshape<B: Backend>(tensor: FloatTensor<B>, shape: Vec<usize>) -> FloatTensor<B> {
-    if dims::<B>(&tensor) == shape {
+    if full_shape::<B>(&tensor) == shape {
         tensor
     } else {
         B::float_reshape(tensor, Shape::from(shape))
@@ -622,7 +628,7 @@ fn reshape<B: Backend>(tensor: FloatTensor<B>, shape: Vec<usize>) -> FloatTensor
 /// Sum each of `axes` with a size other than 1, and keep it as a size-1 axis.
 fn sum_dims<B: Backend>(mut tensor: FloatTensor<B>, axes: &[usize]) -> FloatTensor<B> {
     for &axis in axes {
-        if dims::<B>(&tensor)[axis] != 1 {
+        if full_shape::<B>(&tensor)[axis] != 1 {
             tensor = B::float_sum_dim(tensor, axis);
         }
     }

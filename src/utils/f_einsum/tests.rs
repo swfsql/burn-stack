@@ -3,6 +3,10 @@
 //!
 //! The operand values are a fixed function of the element index, so the tests
 //! use no random draws.
+//!
+//! The subscripts `i`, `j`, `k`, `x` and `y` are abstract axes of the test
+//! equations, not the letters of `../burn-mamba/docs/notation.md`. The other
+//! subscripts take their meaning from that table.
 
 use crate::utils::fprim::F;
 use crate::utils::test_helpers::{dtype_tol, max_rel_diff, test_device};
