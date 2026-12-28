@@ -114,3 +114,20 @@ and the `sum`, so `einsum!` gains nothing. S1-15 is an oracle and stays.
   `assert_every_stage_keeps_a_router_decision` asserts that each stage
   keeps a position with `p < 1`. `cargo test --lib -- --test-threads=1`
   passes (348 passed, 4 ignored).
+- `dd0c2c9` and `b0679fd` fix the draws of 8 more tests. Each seeds the
+  RNG with 0 and asserts its precondition:
+  - `dd0c2c9` (H-Net): `downsample_grad_scale_kept_ste_routes_task_gradients_to_every_stage_router`
+    and `downsample_grad_smooth_downsampled_routes_task_gradients_and_carries_state`
+    (`assert_every_stage_keeps_a_router_decision`, copied into
+    `hnet/tests.rs`), `downsample_grad_none_sends_no_task_gradient_to_router`,
+    `gated_dechunk_identity_init_and_step_parity` and
+    `width_proj_zero_init_and_step_parity` (`assert_every_stage_keeps`).
+  - `b0679fd` (activation): `gated_mlp_activation_bias_parity_and_config`,
+    `rms_norm_gated_activation_bias_and_config` and
+    `ref_block_activation_bias_parity_and_config`. The existing `> 1e-4`
+    assert is the precondition, and its message now names it.
+- The scan of seeds 0-99 found no failing seed for any of the 8 tests. So
+  the scan does not show that the precondition asserts are the real failure
+  condition. The asserts state what the draws must give.
+- After the fixes, `cargo test --lib -- --test-threads=1` passes (348
+  passed, 4 ignored). `wrappers_propagate_gradients` did not change.
