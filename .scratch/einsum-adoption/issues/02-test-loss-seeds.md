@@ -104,3 +104,13 @@ and the `sum`, so `einsum!` gains nothing. S1-15 is an oracle and stays.
   (`stages.1.router.Predictor.proj.weight` got a near-zero gradient). It
   passed 30 of 30 runs after that. It is probably another draw
   precondition. Not examined.
+- `fdb55fb` fixes
+  `a_decoderless_hnet_runs_bidirectional_blocks_through_forward_main`
+  (seed 36 of 0-99 fails, with a zero gradient on the stage 0 `Cosine`
+  router). The cause is the test draws, not the code. At seed 36, each
+  stage keeps only the positions that `force_last` forces. `force_last`
+  sets `p = 1` as a constant, so `STE(Pₖ)` sends no gradient to the
+  routers of stage 0 or stage 1. The test seeds the RNG with 0, and
+  `assert_every_stage_keeps_a_router_decision` asserts that each stage
+  keeps a position with `p < 1`. `cargo test --lib -- --test-threads=1`
+  passes (348 passed, 4 ignored).
