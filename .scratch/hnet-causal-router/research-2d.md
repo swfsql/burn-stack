@@ -103,6 +103,14 @@ The words of this note follow `GLOSSARY.md`:
    row-scan form like `smooth`. Chimera's graph form can mix irregular groups,
    and PPMA's learned edge decays are a candidate router signal. The stage
    order does not change.
+10. **modal-ssm (section 2.8).** A local design note builds every block from
+    one screened-diffusion energy and reads a causal axis with a filter and
+    an omni axis with a smoother. Its convex directed walk generalizes the
+    top-left Mamba2D scan and one Chimera DAG, and it answers open question
+    29. Its zero-flux phases give the free 2D RoPE that section 2.7 asked
+    for. Its 1-D filter is one standard SSD call and gives a causal chunk
+    mean, a new candidate gradient path for a decoder-less router. Its blocks
+    are untrained.
 
 ## Sources
 
@@ -145,6 +153,8 @@ New sources of this note. The keys of `research.md` keep their meaning.
 | `M2RS`, `M3RS` | `../burn-mamba/src/mamba2/mamba2.rs`, `../burn-mamba/src/mamba3/mamba3.rs` | Headers of the Mamba-2 and Mamba-3 blocks: the scalar-decay recurrence, the 1-semiseparable mask, the rotation ("RoPE trick"). |
 | `ADR10` | `../burn-mamba/docs/adr/0010-one-standard-ssd-scan.md` | One standard SSD scan for Mamba-2 and double-SSD. |
 | `SEGS` | `src/modules/misc/segsum.rs` | Local stable segment sum of a 1-semiseparable mask. |
+| `MSSM` | `../papers/self/modal-ssm/modal-ssm-blocks.md` | A local design note (v0, 28 Dec 2026): SSM blocks by axis kind from one screened-diffusion energy. §0 (summary, block table), §1 (axis kinds, orders, readouts, state factors), §2 (primitives), §3 (blocks per modality), §4 (Mamba-3 parts), §6-§8 (pitfalls, build order, open questions). It cites this note. |
+| `MSSMC` | `../papers/self/modal-ssm/modal_ssm_checks.py`, `checks_output.txt` | Its float64 checks (125, all passing in the saved output). This note read the saved output and did not run the script. |
 | `CHK5` | `.scratch/hnet-causal-router/scripts/check_2d_decay_kernels.py` | Our check of the weight of one source unit under the Mamba2D, Chimera and PPMA decay rules. Run it with `python3 -I` and the arguments `0.9 48`. |
 
 `CHK4`, `CHK5` and `HTXT` are throwaway scripts. This note gives every result
@@ -621,7 +631,8 @@ unit. Each product multiplies the edge decays along its path.
   two positions (`M3RS:76-87`). On a grid, many paths link two units. The
   cumulative rotation is then path-dependent unless the per-edge angles form
   a gradient field, for example `θ(i, j) = θ_row(i) + θ_col(j)`. So the
-  "RoPE trick" does not carry over to Mamba2D or Chimera as it is.
+  "RoPE trick" does not carry over to Mamba2D or Chimera as it is. Section
+  2.8 gives the checked form of this remark (`MSSM` §2.3, §2.5).
 
 #### Roles in a 2D H-Net
 
@@ -646,6 +657,129 @@ unit. Each product multiplies the edge decays along its path.
   a low `α_ij` or `a_ij` means the encoder forgets across that edge. This
   ties the router to the encoder parameters. DC-DiT's predictability residual
   (`DCD` App. D.10) is the tested alternative.
+
+### 2.8 modal-ssm: one energy, one readout per axis kind
+
+`MSSM` is a local design note, not a paper. It is a catalogue of SSM blocks,
+one per modality, with float64 checks of the algebra (`MSSMC`). It cites this
+note and answers some of its open questions. **Stated**: no block in it is
+trained (`MSSM` §0, §9).
+
+#### What it proposes
+
+1. **One operator.** **Stated**: every block is the Green's function of a
+   screened-diffusion energy on the sites of the data (`MSSM` §0, §1.3):
+
+   ```text
+   E(h) = ½ Σ_s g_s |h_s|² + ½ Σ_(s,t) p_st |h_s − e^{iθ_st} h_t|² − Re⟨h, F⟩,   F = g ⊙ (B ⊗ x)
+   A = diag(g) + L_θ      G = A⁻¹ diag(g)      Y = ((C Bᵀ) ∘ G) X
+   ```
+
+   `g_s` is a ground (an observation precision), `p_st` an edge (a smoothness
+   precision) and `θ_st` a phase on the edge. With `θ = 0`, `G ≥ 0` and its
+   rows sum to 1 (`MSSM` §1.3).
+2. **Axis kinds.** **Stated**: an axis is causal (C), causal with a bounded
+   lookahead (C+L), omni-directional (O), periodic (P), a set (S), or a graph
+   or tree (G). Each kind adds its own edges: chains, rings, complete graphs
+   or the graph (`MSSM` §1.1).
+3. **Causal and omni are two readouts of one operator.** **Stated**: an omni
+   axis reads the full solution (the smoother). A causal axis reads the
+   solution of the prefix problem at its last slice (the filter). So one set
+   of coefficients `(p, g, θ)` serves causal and bidirectional heads (`MSSM`
+   §1.3).
+4. **1-D chain.** **Data** (`MSSMC` §2.1): the filter is a convex EMA
+   `c_t = (1 − K_t) c_{t−1} + K_t u_t` with a Kalman gain `K_t = g_t/e_t`
+   from a Riccati recursion. An edge `p = 0` resets the filter. With `p`
+   large inside chunks and 0 between them, the smoother is the g-weighted
+   chunk mean at every position. The decay depends on the history, not on the
+   current token only (0.492 against 0.865 for the same `(p, g)`).
+5. **Step forms.** **Stated** (`MSSM` §0 table, §3):
+
+   | Axes | Block | Step state |
+   |---|---|---|
+   | C (1-D) | Mamba-3, or the Kalman-gain option | Mamba-3 state, or `(z, e)` |
+   | C+L | small-`r` dial or fixed-lag smoother | `(z, e)` plus a ring buffer of `L` positions |
+   | C × O (piano roll, next-row images) | semi-causal Kalman block, tiers 1-3 | one slice per step: `Y_t` (`W · N · P`), plus `E_t` (`W × W`) in tier 2 |
+   | C × C, product order | directed walk | the frontier of states, `O((H + W) · N · P)` |
+   | C × O² (video) | semi-causal block with a 2D slice | one frame per step |
+
+#### Relation to section 2.7
+
+- **Directed walk.** **Stated**: for two causal axes in the product order,
+  `h_ij = a_ij [π_ij h_{i−1,j} + (1 − π_ij) h_{i,j−1}] + (1 − a_ij) B_ij x_ijᵀ`
+  (`MSSM` §2.5). **Data** (`MSSMC` §2.5): it equals the dense resolvent, it
+  is row-stochastic and zero outside the past quadrant, and its kernel is
+  `C(m+n, m) π^m (1−π)^n a^{m+n} (1−a)`.
+  - **Stated**: Mamba2D and Chimera are unnormalized members of this family
+    (`MSSM` §2.5). Its table repeats the `CHK5` weights at `(8, 8)`: 0.036
+    for Mamba2D and 9.32 for Chimera, against 0.0036 for the convex walk at
+    `π = ½`. **Data**: these match `CHK5` (0.03639 and 9.316).
+  - **Inference**: so the directed walk is a generalization of the
+    top-left Mamba2D scan and of one Chimera DAG, with convex weights and a
+    learned direction `π`.
+- **PPMA.** **Stated**: the "separable L-path" (one convex causal scan along
+  `j`, then one along `i`) is one of PPMA's two paths, made causal (`MSSM`
+  §3.5).
+- **Chimera's general graph.** **Stated**: on a graph axis, including H-Net
+  groups, the block is elliptic on the graph Laplacian. On a DAG it is the
+  directed walk with convex weights (`MSSM` §3.9).
+- **SSD of burn-mamba.** **Data** (`MSSMC` §2.1): the 1-D filter is one
+  causal SSD call (decay `a`, key scale `g`, read scale `1/e`) after a
+  Möbius scan for `e`. The smoother is one causal and one strict anticausal
+  SSD call. **Inference**: so the 1-D blocks of `MSSM` fit the one standard
+  SSD scan of `ADR10`, with a new scan for `e` beside it.
+- **The rank-1 input gap.** **Stated**: spatial coupling loses the rank-1
+  write per token across sites, so a coupled block must hold the `N · P`
+  state per site, at least per chunk. The proposed fix is a small `N` and `P`
+  per site (`MSSM` §1.4). Tier 1 runs each spectral mode as a segment-sum
+  matmul with materialized inputs (`MSSM` §3.4).
+  - **Inference**: this agrees with section 2.7, and the gap stays. The
+    tier-1 form is the `smooth`-like scan that section 2.7 proposed.
+- **The rotation gap.** **Data** (`MSSMC` §2.2-2.3, §2.5): on a chain, edge
+  phases are a gauge transform, which is the RoPE trick. Phases with zero
+  flux are differences of a site potential. On a grid and on the directed
+  walk, they are also a gauge: 2D RoPE on `B` and `C` at no cost.
+  - Phases with nonzero flux are not removable. They need a complex solve,
+    and they stay bounded (`|G_θ| ≤ G_0`).
+  - **Stated**: a rotation on the key factor must use one angle per slice
+    (`MSSM` §1.4).
+
+#### Roles in a 2D H-Net and in the axis taxonomy
+
+- **Axis taxonomy.** **Stated**: `MSSM` §1.1-1.2 refines section 4. It adds
+  periodic, set, graph and bounded-lookahead axes. It also names three
+  orders on two causal axes: product (quarter-plane), lexicographic (raster),
+  and block (slices causal, sites omni).
+  - **Inference**: section 3.1 mixes the product and lexicographic orders
+    under "raster". A top-left Mamba2D scan or Chimera DAG is causal in the
+    product order, so it is also causal in raster order. But it reads only
+    the past quadrant, not the part of the rows above that lies to the right.
+- **(a) Outer encoder or decoder.**
+  - **Stated**: for raster images, `MSSM` recommends Mamba-3 in Hilbert order
+    (Design A) or row-block causality with a slice head per row. An exact
+    raster prefix filter is expensive (`MSSM` §3.5, §8 item 4).
+  - **Stated**: for video, `MSSM` uses the semi-causal block with a 2D slice
+    and names Design D, split by axis, as the first baseline (`MSSM` §3.7).
+  - **Stated**: for a piano roll, time is C, pitch is O with a fixed musical
+    graph, and instruments are S. Pitch coupling starts near `1e−4` per frame,
+    because diffusion along pitch removes note identity (`MSSM` §2.14, §3.4).
+    The baselines include 1-D Mamba-3 on REMI or Octuple events (`MSSM` §7).
+- **(b) Inner stack.** **Stated**: folding the omni axes into one vector per
+  step (section 4.5) is the DC-mode limit of tier 1. The H-Net seam can run
+  on the DC chain while the full field stays inside the block (`MSSM` §3.4).
+  An H-Net chunk hierarchy is a tree axis with exact two-pass smoothing
+  (`MSSM` §2.12, §3.9).
+- **(c) Router signal.** **Stated**: `1 − p_t` of the edge field is a soft
+  chunk boundary, and the smoother then pools each chunk. `MSSM` lists the
+  edge field as a candidate H-Net router (`MSSM` §3.1, §8 item 6).
+- **A causal soft pool (Inference).** With edges `p_t` set from the router,
+  the 1-D filter resets at a chunk start and averages inside a chunk
+  (`MSSMC` §2.1). Its value at a chunk end is then the g-weighted chunk mean,
+  causal, with a gradient to every `p_t` through `K_t`. This is a candidate
+  for option 4 of
+  [`research.md` section 4.4](research.md#44-router-gradient-path-without-a-dechunk)
+  (causal soft pooling, as in DTP), built from one Möbius scan and one SSD
+  call.
 
 ## 3. What "causal" means on a grid
 
@@ -972,16 +1106,20 @@ earlier group) is not published. Keep it behind open question 14.
    `force_last`. Compare `DownsampleGrad::{None, ScaleKeptSte,
    SmoothDownsampled}` against raster order. Extend `CHK3` to count chunk
    parts and box aspect on the learned chunks. This tests open question 15
-   and new question 17.
+   and new question 17. If all three options stall, the Kalman-filter chunk
+   mean of section 2.8 is the next candidate (new question 31).
 2. **Stage 2, `mnist-class`, `routing.rs` and `cache.rs`.** Add the causal
    grid router of Design B in raster order. Log DC-DiT's three stability
    statistics against the Cosine and MlpPredictor routers. This tests new
    question 18.
    - **Stage 2b, optional, a new causal block.** Give the encoder 2D context
-     with one top-left Chimera DAG or Mamba2D scan in raster order (section
-     2.7). Build it from row scans in the form of `smooth`. Its step caches the
-     states of the last row. Compare it with a 1-D Mamba encoder under the
-     same router. This tests new questions 26 and 27.
+     with the convex directed walk of `MSSM` §2.5 in raster order, with heads
+     of different `π` (section 2.8). It replaces the unnormalized top-left
+     Mamba2D scan or Chimera DAG of section 2.7. Build it from row scans in
+     the form of `smooth`, with a step that caches the states of the last
+     row. It reads only the past quadrant.
+   - Compare it with a 1-D Mamba encoder in raster and in Hilbert order under
+     the same router. This tests new questions 26 and 27.
 3. **Stage 3, `mnist-ae`, a new `Block`-only module.** Port DC-DiT's stage
    (Design C) at patch size 2. It reuses `chunk.rs`. Compare nearest-kept
    plug-back with and without Gaussian smoothing, as `DCD` Table 3 does. A
@@ -989,14 +1127,17 @@ earlier group) is not published. Keep it behind open question 14.
    bidirectional encoder and decoder on the grid.
 4. **Stage 4, a new video host.** Build Design D with the `TRM` rule as the
    router, then a learned router. This stage needs the frame-major pack and a
-   block-causal inner stack, so it needs its own ticket and ADR.
+   block-causal inner stack, so it needs its own ticket and ADR. The
+   semi-causal Kalman block of `MSSM` §3.7 (time C, frame O²) is a candidate
+   encoder, and Design D split by axis is its first baseline.
 5. **Stage 5, deferred.** Non-local grouping (HiT, Cartesia) waits on open
    question 14 and ADR-0015. A Chimera graph mixer over the groups (section
    2.7) is the candidate inner stack. It is the only mixer of this note that
    mixes irregular groups with a decay structure. This tests new question 28.
 
 The order of the stages does not change. Section 2.7 adds Stage 2b and
-candidates for Stages 3 and 5.
+candidates for Stages 3 and 5. Section 2.8 replaces the Stage 2b mixer with
+the convex directed walk, and adds candidates for Stages 1 and 4.
 
 ## Open questions
 
@@ -1011,7 +1152,9 @@ Changes to the open questions of
 - **15 (gradient path for a causal classifier): still open, more candidates.**
   Add two candidates: training-time masking with a Gumbel STE (DynamicViT,
   section 2.6) and plain `p` scaling with a pretrained router (VTR). Add
-  distribution-shaping losses (MSViT, A-ViT) against collapse.
+  distribution-shaping losses (MSViT, A-ViT) against collapse. Section 2.8
+  adds a causal soft pool from a Kalman filter whose edges come from the
+  router (new question 31).
 - **16 (relax `forward`, optional decoder): answered in code.** **Stated**:
   tickets 03 and 04 relaxed `HNet::forward` to `Block`, made the stage
   decoder optional and added `HNet::forward_main` and `DownsampleGrad`
@@ -1055,16 +1198,37 @@ New questions:
 26. Does a causal quarter-plane encoder (one top-left Mamba2D scan or Chimera
     DAG) help a raster router on `mnist-class` against a 1-D Mamba encoder?
     Its kernel favors the scan diagonal by `C(2k, k)` against the axes
-    (`CHK5`). Does that bias the chunk ends?
+    (`CHK5`). Does that bias the chunk ends? **Partly answered (`MSSM`
+    §2.5).** **Stated**: the diagonal weight is the binomial law of transport
+    along the direction `π`, and heads with different `π` cover axes and
+    diagonals. The question of the router stays open.
 27. Can the encoder's own edge decays (PPMA `α`, `β`, Mamba2D `Δ_T`, `Δ_L`,
     Chimera `A_ij`) serve as the router signal? Is a router that shares them
-    more stable or less stable than a separate router?
+    more stable or less stable than a separate router? **Still open.**
+    `MSSM` §8 item 6 asks the same question for the Kalman edge field
+    `1 − p_t`.
 28. For a Chimera mixer over groups, which adjacency works: shared borders
     from the plug-back map, nearest centroids, or a learned affinity? Does a
-    DAG in group creation order give a causal inner stack?
+    DAG in group creation order give a causal inner stack? **Still open.**
+    `MSSM` §3.9 names the same candidates and the convex directed walk for a
+    DAG.
 29. Chimera's `1/√k` merge lets the weight of one source grow along the
     diagonal when the decay is above `1/√2` (`CHK5`). Does a port need a
-    bound on the decay, or does training keep `Δ` large enough?
+    bound on the decay, or does training keep `Δ` large enough? **Answered
+    by a design (`MSSM` §2.5, `MSSMC` §2.5).** **Data**: with convex weights
+    `a[π, 1 − π]` and `(1 − a)` on the input, the walk is row-stochastic, and
+    the total weight at Manhattan distance `d` is `a^d (1 − a)`. A port uses
+    this normalization in place of `1/√k`. Whether a trained Chimera keeps
+    `Δ` large enough stays untested.
 30. Mamba2D's paper (v1) states an Euler form with a full `N × N` matrix `A`.
     The released code (v2) uses `exp(Δ A)` with a diagonal `A`. Which form
-    gave the results of the paper?
+    gave the results of the paper? `MSSM` does not address it.
+31. Set the edges `p_t` from the router, with `p = 0` at a chunk start.
+    Then the Kalman filter of `MSSM` §2.1 gives a causal g-weighted chunk
+    mean with a gradient to every `p_t`. Does it train a decoder-less router
+    (`mnist-class`) better than the three `DownsampleGrad` options? It needs
+    one Möbius scan and one SSD call (section 2.8).
+32. For raster images, `MSSM` prefers Hilbert-order Mamba-3 or row-block
+    causality to an exact raster filter (`MSSM` §3.5). Does a row-block host
+    (one row per step, a slice head per row) fit `mnist-class` better than a
+    per-pixel step? It needs the multi-token step of question 25.
