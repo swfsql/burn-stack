@@ -108,3 +108,14 @@ The seam is "One module alone" (`docs/agents/testing.md`): the sibling
 - Left over: `embed_pairs` (`network.rs`) has an outer product
   `flag_bs1 * flag_d.reshape([1, 1, d_model])` that the inventory does not
   list.
+- `e0e81c4` fixes `Routing::fractions`. With f16 probabilities, `G` summed
+  in f16, and the division by the f32 count panicked on flex ("binary_op:
+  dtype mismatch"). It now upcasts `prob_bs` to f32, as `cos_distance` and
+  `smooth` do, and casts `F` and `G` back. The new test
+  `fractions_of_f16_probabilities_sum_in_f32` panics before the fix.
+- `4474717` restores the broadcast contract of `normed_score`. The
+  einsum is `"...d,...d,u->...u"`, with `scale` as the `[1]` operand `u`.
+  `w` broadcasts on each non-feature axis, and any `D ≥ 1` works. The new
+  test `normed_score_broadcasts_the_query_on_each_other_axis` compares it
+  with the old formula. It fails on the ticket-01 code. No version bump,
+  because the old contract comes back.

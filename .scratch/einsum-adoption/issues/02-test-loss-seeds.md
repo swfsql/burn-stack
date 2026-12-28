@@ -87,3 +87,20 @@ and the `sum`, so `einsum!` gains nothing. S1-15 is an oracle and stays.
   so the 0 in 50 plain fails above is probably chance.
 - Left over: `chunk_cap_single_stage_matches_prefix_outputs_and_gradients`
   fails 5 in 200 seeds ("test requires overflow"), another draw precondition.
+- `38c3b45` fixes `hnet_mlp_routers_activation_bias_parity` (seed 24 of
+  0-99 fails). A bias that shifts each hidden unit by the same `c` moves
+  the logit by `−c·ΣW₂`. At seed 24, `ΣW₂ = 1.7e-4`, so the bias changes
+  the probabilities by less than `1e-4`. The test seeds the RNG with 0
+  and asserts `|ΣW₂| > 0.005`. `FixedDraws` moves to `utils::test_helpers`.
+- `e5d8a91` fixes the chunk cap test (seeds 34, 56, 60 and 66 of 0-99
+  fail). `bias_routers_high` does not bias a Cosine router, so a
+  `Start/Cosine` row can keep 3 positions or fewer. The test seeds the RNG
+  with 0. The overflow assert states the precondition.
+- After the fixes, `scripts/check.sh` passes (396 tests) with its prose step
+  skipped. The prose step fails only on
+  `.scratch/hnet-causal-router/research-2d.md`, a file of another session.
+- Left over: the plain `cargo test --lib` failed one time in
+  `a_decoderless_hnet_runs_bidirectional_blocks_through_forward_main`
+  (`stages.1.router.Predictor.proj.weight` got a near-zero gradient). It
+  passed 30 of 30 runs after that. It is probably another draw
+  precondition. Not examined.
