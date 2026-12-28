@@ -78,15 +78,15 @@ beside the module of `f_einsum!`.
   values, and compares them at `dtype_tol(1e-5)` (relative to the max
   magnitude, as the other `fprim` users do). Cases, each with non-trivial
   sizes (no axis of size 1 unless the case asks for one):
-  - [ ] matmul `ij,jk->ik`, and batched `bij,bjk->bik`;
-  - [ ] broadcast batch axes, one operand with a size-1 batch axis;
-  - [ ] outer product `bi,bj->bij`;
-  - [ ] multi-axis reduction `bnlhp,bnlhp->bhn`;
-  - [ ] a diagonal `ii->i`, and a trace `ii->`;
-  - [ ] an ellipsis `...ij,...jk->...ik` with two operand ranks;
-  - [ ] three operands `bh,bhr,bhp->bhpr`;
-  - [ ] a reorder `bnlh->bhnl`;
-  - [ ] a singleton contracted axis `bmhp,bmhr->bhpr` with `m == 1`;
+  - [ ] matmul `ij,jk->ik`, and batched `bij,bjk->bik`.
+  - [ ] broadcast batch axes, one operand with a size-1 batch axis.
+  - [ ] outer product `bi,bj->bij`.
+  - [ ] multi-axis reduction `bnlhp,bnlhp->bhn`.
+  - [ ] a diagonal `ii->i`, and a trace `ii->`.
+  - [ ] an ellipsis `...ij,...jk->...ik` with two operand ranks.
+  - [ ] three operands `bh,bhr,bhp->bhpr`.
+  - [ ] a reorder `bnlh->bhnl`.
+  - [ ] a singleton contracted axis `bmhp,bmhr->bhpr` with `m == 1`.
   - [ ] an empty output `bsd,bsd->` (shape `[1]`).
 - [ ] One test per panic: an invalid equation, a rank mismatch, a size mismatch.
   Each `#[should_panic(expected = "f_einsum")]`.
